@@ -4,6 +4,7 @@ rules_version = '2';
 // =====================================
 // Data model (everything lives under one fixed conversation):
 //   conversations/keury-rossely/messages/{messageId}
+//   conversations/keury-rossely/media/{mediaId}/chunks/{chunkIndex}
 //   conversations/keury-rossely/presence/{keury|rossely}
 //   conversations/keury-rossely/receipts/{keury|rossely}
 //
@@ -48,23 +49,75 @@ service cloud.firestore {
     }
 
     function messageFields() {
-      return ['senderKey', 'senderName', 'text', 'createdAt', 'updatedAt', 'reactions'];
+      return ['senderKey', 'senderName', 'text', 'createdAt', 'updatedAt', 'reactions', 'media'];
+    }
+
+    function mediaFields() {
+      return ['id', 'kind', 'mime', 'size', 'chunkCount', 'width', 'height', 'durationMs'];
+    }
+
+    // Optional photo/voice metadata stored directly on the message. The actual
+    // bytes live in 512 KiB-safe base64 chunks under media/{id}/chunks/* so the
+    // whole feature stays on firestore.googleapis.com (no Firebase Storage host).
+    function validMedia(media) {
+      return media is map
+        && media.keys().hasOnly(mediaFields())
+        && media.id is string
+        && media.id.size() >= 8
+        && media.id.size() <= 128
+        && media.id.matches('^[A-Za-z0-9-]+$')
+        && media.kind is string
+        && media.mime is string
+        && media.size is int
+        && media.size > 0
+        && media.size <= 6291456
+        && media.chunkCount is int
+        && media.chunkCount >= 1
+        && media.chunkCount <= 12
+        && media.size <= media.chunkCount * 524288
+        && media.size > (media.chunkCount - 1) * 524288
+        && media.width is int
+        && media.height is int
+        && media.durationMs is int
+        && (
+          (
+            media.kind == 'image'
+            && media.mime in ['image/jpeg', 'image/png', 'image/webp']
+            && media.width > 0
+            && media.width <= 6000
+            && media.height > 0
+            && media.height <= 6000
+            && media.durationMs == 0
+          )
+          || (
+            media.kind == 'voice'
+            && media.mime in ['audio/webm', 'audio/mp4', 'audio/ogg', 'audio/mpeg']
+            && media.width == 0
+            && media.height == 0
+            && media.durationMs > 0
+            && media.durationMs <= 120000
+          )
+        );
     }
 
     // A new message must be authored by the signed-in member, timestamped by
-    // the server, between 1 and 4000 characters, and start with no reactions.
+    // the server, start with no reactions, and carry either text (1–4000
+    // characters) or validated photo/voice media metadata (text is then an
+    // optional caption).
     function validNewMessage() {
       let data = request.resource.data;
+      let hasMedia = data.keys().hasAny(['media']);
       return data.keys().hasOnly(messageFields())
         && data.senderKey == myKey()
         && data.senderName == nameFor(myKey())
         && data.text is string
-        && data.text.size() > 0
         && data.text.size() <= 4000
+        && (data.text.size() > 0 || hasMedia)
         && data.createdAt == request.time
         && data.updatedAt == request.time
         && data.reactions is map
-        && data.reactions.keys().size() == 0;
+        && data.reactions.keys().size() == 0
+        && (!hasMedia || validMedia(data.media));
     }
 
     // Existing messages are immutable except for the signed-in member's own
@@ -132,6 +185,25 @@ service cloud.firestore {
         && resource.data.createdAt is timestamp
         && resource.data.reactions is map;
       allow delete: if false;
+    }
+
+    // Media chunks are write-once base64 strings. Each chunk stays below
+    // Firestore's 1 MiB document limit (512 KiB raw -> ~699 KB base64) and can
+    // only be created by the member who will own the message. Updates/deletes
+    // are denied, so one member cannot alter the other's attachment.
+    match /conversations/{conversationId}/media/{mediaId}/chunks/{chunkIndex} {
+      allow read: if isMember() && isChat(conversationId);
+      allow create: if isMember()
+        && isChat(conversationId)
+        && request.resource.data.keys().hasOnly(['senderKey', 'index', 'data'])
+        && request.resource.data.senderKey == myKey()
+        && request.resource.data.index is int
+        && request.resource.data.index >= 0
+        && request.resource.data.index <= 11
+        && request.resource.data.data is string
+        && request.resource.data.data.size() > 0
+        && request.resource.data.data.size() <= 700000;
+      allow update, delete: if false;
     }
 
     match /conversations/{conversationId}/presence/{profileKey} {

@@ -53,6 +53,13 @@ export function formatTime(date) {
   return TIME_FORMAT.format(date);
 }
 
+export function formatDuration(milliseconds) {
+  const totalSeconds = Math.max(0, Math.round((Number(milliseconds) || 0) / 1000));
+  const minutes = Math.floor(totalSeconds / 60);
+  const seconds = String(totalSeconds % 60).padStart(2, "0");
+  return `${minutes}:${seconds}`;
+}
+
 /**
  * "Today 10:42 AM", "Yesterday 9:15 PM", "Dec 27, 10:42 AM" or
  * "Dec 27, 2025, 10:42 AM".

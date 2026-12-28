@@ -15,6 +15,7 @@ import {
   formatSeparator,
   formatLastSeen,
   formatTime,
+  formatDuration,
   isSameDay,
 } from "./js/format.js";
 import { icon, fillIconSlots } from "./js/icons.js";
@@ -39,6 +40,24 @@ const EMOJI_OPTIONS = [
   { emoji: "👎", label: "thumbs down" },
   { emoji: "😮", label: "surprised" },
   { emoji: "😢", label: "sad" },
+];
+const MEDIA_CHUNK_BYTES = 512 * 1024;
+const MAX_MEDIA_BYTES = MEDIA_CHUNK_BYTES * 12; // 6 MiB raw, matches firestore.rules
+const MAX_IMAGE_DIMENSION = 1600;
+const IMAGE_TARGET_BYTES = 950 * 1024;
+const IMAGE_QUALITY_START = 0.85;
+const IMAGE_QUALITY_MIN = 0.48;
+const MAX_IMAGE_FILE_BYTES = 45 * 1024 * 1024;
+const MAX_VOICE_MS = 120_000;
+const MIN_VOICE_MS = 400;
+const NOTIFICATIONS_KEY = "reaperchat.notifications";
+const APP_PANEL_SEEN_KEY = "reaperchat.appPanelSeen";
+const VOICE_MIME_CANDIDATES = [
+  "audio/webm;codecs=opus",
+  "audio/webm",
+  "audio/mp4",
+  "audio/ogg;codecs=opus",
+  "audio/ogg",
 ];
 
 const prefersReducedMotion = window.matchMedia("(prefers-reduced-motion: reduce)");
@@ -105,6 +124,17 @@ const state = {
   pickerMessageId: null,
   pickerTrigger: null,
   pickerAnchor: null,
+
+  mediaCache: new Map(),
+  attachment: null,
+  recording: null,
+  voiceResume: null,
+  lightboxReturnFocus: null,
+  lightboxMessageId: null,
+  installPrompt: null,
+  notificationsWanted: true,
+  appPanelSeen: false,
+  appPanelReturnFocus: null,
 };
 
 // ---------------------------------------------------------------------------
@@ -202,12 +232,42 @@ function cacheDom() {
     "reactionPicker",
     "srAnnouncer",
     "toastRegion",
+    "appButton",
+    "appButtonDot",
+    "appPanel",
+    "appPanelClose",
+    "installStatus",
+    "installButton",
+    "notificationStatus",
+    "notificationToggle",
+    "testNotificationButton",
+    "notificationNote",
+    "attachmentPreview",
+    "attachmentThumb",
+    "attachmentTypeIcon",
+    "attachmentTitle",
+    "attachmentDetail",
+    "attachmentRemove",
+    "recordingBar",
+    "recordingTime",
+    "cancelRecording",
+    "finishRecording",
+    "imageButton",
+    "voiceButton",
+    "imageInput",
+    "lightbox",
+    "lightboxImage",
+    "lightboxCaption",
+    "lightboxDownload",
+    "lightboxClose",
   ];
   ids.forEach((id) => {
     dom[id] = $(id);
   });
   dom.themeButtons = Array.from(document.querySelectorAll("[data-theme-toggle]"));
   dom.themeColorMeta = document.querySelector('meta[name="theme-color"]');
+  dom.sheetBackdrops = Array.from(document.querySelectorAll("[data-sheet-close]"));
+  dom.lightboxBackdrops = Array.from(document.querySelectorAll("[data-lightbox-close]"));
 }
 
 function showOnly(view) {
@@ -572,6 +632,14 @@ function resetChatState(profile) {
   state.pickerMessageId = null;
   state.pickerTrigger = null;
   state.pickerAnchor = null;
+  state.mediaCache = new Map();
+  state.attachment = null;
+  state.recording = null;
+  state.voiceResume = null;
+  state.lightboxReturnFocus = null;
+  state.lightboxMessageId = null;
+  state.notificationsWanted = storedNotificationsWanted();
+  state.appPanelSeen = storedPanelSeen();
 }
 
 function clearChatDom() {
@@ -589,6 +657,9 @@ function clearChatDom() {
   dom.charCount.textContent = "";
   dom.sendButton.disabled = true;
   dom.srAnnouncer.textContent = "";
+  resetAttachmentUI();
+  updateRecordingUI();
+  updateAppButtonDot();
 }
 
 function teardownSession() {
@@ -617,6 +688,11 @@ function teardownSession() {
   state.presenceQueued = false;
   state.readMarkInFlight = false;
   closeReactionPicker();
+  stopRecordingSilently();
+  clearAttachment();
+  closeLightbox({ restoreFocus: false });
+  releaseMediaCache();
+  closeAppPanel({ restoreFocus: false });
 }
 
 function updateDocumentTitle() {
@@ -646,11 +722,15 @@ async function enterChat(profile) {
   dom.connectionBanner.hidden = true;
   dom.connectionBanner.textContent = "";
   dom.composerInput.value = "";
+  dom.recordingBar.hidden = true;
+  resetAttachmentUI();
   updateComposerUI();
   updateComposerKeyboardHints();
   updateDocumentTitle();
   updateHeaderStatus();
   updateConnectionBanner();
+  updateAppButtonDot();
+  updateAppPanel();
   showOnly("chat");
 
   startSessionSubscriptions();
@@ -762,6 +842,14 @@ async function lockChat({ sessionEnded = false, message = "" } = {}) {
     state.jumpReason = null;
     state.unreadWhileHidden = 0;
     closeReactionPicker();
+    stopRecordingSilently();
+    closeLightbox({ restoreFocus: false });
+    releaseMediaCache();
+    clearAttachment();
+    closeAppPanel({ restoreFocus: false });
+    state.mediaCache = new Map();
+    state.attachment = null;
+    state.recording = null;
     clearToasts();
     clearChatDom();
     state.locking = false;
@@ -799,6 +887,7 @@ function normalizeIncomingMessage(raw) {
     createdAt,
     createdAtMs: createdAt.getTime(),
     reactions: { ...(raw.reactions ?? {}) },
+    media: raw.media && typeof raw.media === "object" ? { ...raw.media } : null,
     pending: false,
     failed: false,
   };
@@ -813,6 +902,7 @@ function handleMessagesSnapshot(messages) {
   let newIncomingCount = 0;
   let newOutgoingCount = 0;
   let firstNewIncoming = null;
+  let lastNewIncoming = null;
 
   for (const raw of messages) {
     if (!raw || !Object.prototype.hasOwnProperty.call(PROFILES, raw.senderKey)) continue;
@@ -826,6 +916,7 @@ function handleMessagesSnapshot(messages) {
         if (message.senderKey === state.other.key) {
           newIncomingCount += 1;
           firstNewIncoming = firstNewIncoming ?? message;
+          lastNewIncoming = message;
         } else {
           newOutgoingCount += 1;
         }
@@ -863,6 +954,7 @@ function handleMessagesSnapshot(messages) {
     if (firstNewIncoming) {
       announceNewMessage(firstNewIncoming);
     }
+    maybeNotifyIncoming(newIncomingCount, lastNewIncoming);
   }
 
   if (!wasAtBottom && newIncomingCount > 0) {
@@ -898,7 +990,7 @@ function handleReceiptSnapshot(receipt) {
 function announceNewMessage(message) {
   if (!dom.srAnnouncer) return;
   dom.srAnnouncer.textContent = "";
-  const text = `New message from ${message.senderName || state.other.name}: ${truncate(message.text, 160)}`;
+  const text = `New message from ${message.senderName || state.other.name}: ${notificationSummary(message)}`;
   window.setTimeout(() => {
     dom.srAnnouncer.textContent = text;
   }, 40);
@@ -1159,7 +1251,8 @@ function handleSendError(error) {
   if (code === "permission-denied") {
     message = "Firebase rejected that message. Check the Firestore rules from README.md.";
   } else if (code === "invalid-argument") {
-    message = "That message couldn’t be sent. Keep it between 1 and 4000 characters.";
+    message =
+      "That message couldn’t be sent. Check the text length and attachment, then try again.";
   }
   showToast(message, "error");
 }
@@ -1168,10 +1261,579 @@ function handleSendError(error) {
 // Composer and sending
 // ---------------------------------------------------------------------------
 
+function formatBytes(bytes) {
+  const value = Number(bytes) || 0;
+  if (value < 1024) return `${Math.max(0, Math.round(value))} B`;
+  if (value < 1024 * 1024) return `${Math.max(1, Math.round(value / 1024))} KB`;
+  return `${(value / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+function storedNotificationsWanted() {
+  try {
+    return localStorage.getItem(NOTIFICATIONS_KEY) !== "off";
+  } catch (_error) {
+    return true;
+  }
+}
+
+function persistNotificationsWanted(wanted) {
+  try {
+    localStorage.setItem(NOTIFICATIONS_KEY, wanted ? "on" : "off");
+  } catch (_error) {
+    /* Private mode can block storage; the choice still applies this session. */
+  }
+}
+
+function storedPanelSeen() {
+  try {
+    return localStorage.getItem(APP_PANEL_SEEN_KEY) === "1";
+  } catch (_error) {
+    return false;
+  }
+}
+
+function persistPanelSeen() {
+  try {
+    localStorage.setItem(APP_PANEL_SEEN_KEY, "1");
+  } catch (_error) {
+    /* Ignore storage denial. */
+  }
+}
+
+function resetAttachmentUI() {
+  if (!dom.attachmentPreview) return;
+  dom.attachmentPreview.hidden = true;
+  dom.attachmentThumb.hidden = false;
+  dom.attachmentThumb.removeAttribute("src");
+  dom.attachmentThumb.alt = "";
+  dom.attachmentTypeIcon.hidden = true;
+  dom.attachmentTitle.textContent = "Photo";
+  dom.attachmentDetail.textContent = "";
+}
+
+function updateAttachmentPreview() {
+  const attachment = state.attachment;
+  if (!attachment) {
+    resetAttachmentUI();
+    return;
+  }
+  const recordingActive = Boolean(
+    state.recording && (state.recording.active || state.recording.starting),
+  );
+  dom.attachmentPreview.hidden = recordingActive;
+  const sizeLabel = formatBytes(attachment.blob.size);
+  if (attachment.kind === "image") {
+    dom.attachmentTitle.textContent = "Photo";
+    dom.attachmentDetail.textContent = `${attachment.width} × ${attachment.height} · ${sizeLabel}`;
+    dom.attachmentThumb.src = attachment.previewUrl;
+    dom.attachmentThumb.alt = "Selected photo preview";
+    dom.attachmentThumb.hidden = false;
+    dom.attachmentTypeIcon.hidden = true;
+  } else {
+    dom.attachmentTitle.textContent = "Voice note";
+    dom.attachmentDetail.textContent = `${formatDuration(attachment.durationMs)} · ${sizeLabel}`;
+    dom.attachmentThumb.hidden = true;
+    dom.attachmentThumb.removeAttribute("src");
+    dom.attachmentThumb.alt = "";
+    dom.attachmentTypeIcon.hidden = false;
+  }
+}
+
+function clearAttachment() {
+  const attachment = state.attachment;
+  if (attachment?.previewUrl) URL.revokeObjectURL(attachment.previewUrl);
+  state.attachment = null;
+  resetAttachmentUI();
+  if (dom.sendButton) updateComposerUI();
+}
+
+function setAttachment(attachment) {
+  if (state.attachment?.previewUrl && state.attachment.previewUrl !== attachment.previewUrl) {
+    URL.revokeObjectURL(state.attachment.previewUrl);
+  }
+  state.attachment = attachment;
+  updateRecordingUI();
+  updateAttachmentPreview();
+  updateComposerUI();
+  if (finePointerQuery.matches) {
+    dom.composerInput.focus({ preventScroll: true });
+  }
+}
+
+function pickVoiceMime() {
+  if (typeof MediaRecorder === "undefined") return "";
+  if (typeof MediaRecorder.isTypeSupported !== "function") return "";
+  for (const mime of VOICE_MIME_CANDIDATES) {
+    try {
+      if (MediaRecorder.isTypeSupported(mime)) return mime;
+    } catch (_error) {
+      /* Try the next container. */
+    }
+  }
+  return "";
+}
+
+function normalizeAudioMime(value) {
+  const base = String(value || "").split(";")[0].trim().toLowerCase();
+  if (base === "audio/webm" || base === "video/webm") return "audio/webm";
+  if (
+    base === "audio/mp4" ||
+    base === "video/mp4" ||
+    base === "audio/x-m4a" ||
+    base === "audio/m4a"
+  ) {
+    return "audio/mp4";
+  }
+  if (base === "audio/ogg") return "audio/ogg";
+  if (base === "audio/mpeg" || base === "audio/mp3") return "audio/mpeg";
+  return "";
+}
+
+function updateRecordingUI() {
+  if (!dom.recordingBar || !dom.voiceButton) return;
+  const recording = state.recording;
+  const active = Boolean(recording?.active);
+  const elapsed = active ? Math.min(MAX_VOICE_MS, Date.now() - recording.startedAt) : 0;
+  dom.recordingBar.hidden = !active;
+  dom.recordingTime.textContent = active ? `${formatDuration(elapsed)} / 2:00` : "0:00";
+
+  const iconName = active ? "stop" : "mic";
+  if (dom.voiceButton.dataset.iconName !== iconName) {
+    dom.voiceButton.dataset.iconName = iconName;
+    dom.voiceButton.innerHTML = icon(iconName);
+  }
+  dom.voiceButton.classList.toggle("is-recording", active);
+  dom.voiceButton.setAttribute(
+    "aria-label",
+    active ? "Stop recording voice note" : "Record voice note",
+  );
+  dom.voiceButton.title = active ? "Stop recording" : "Record voice note";
+  dom.imageButton.disabled = Boolean(recording && (recording.active || recording.starting));
+  if (dom.attachmentPreview) {
+    dom.attachmentPreview.hidden = active || !state.attachment;
+  }
+}
+
+function stopRecordingSilently() {
+  const recording = state.recording;
+  if (recording) {
+    recording.cancelled = true;
+    recording.discard = true;
+    if (recording.timer) {
+      clearInterval(recording.timer);
+      recording.timer = null;
+    }
+    if (recording.stopTimer) {
+      clearTimeout(recording.stopTimer);
+      recording.stopTimer = null;
+    }
+    const recorder = recording.recorder;
+    if (recorder && recorder.state && recorder.state !== "inactive") {
+      try {
+        recorder.stop();
+      } catch (_error) {
+        /* The stream is torn down below either way. */
+      }
+    }
+    if (recording.stream) {
+      try {
+        recording.stream.getTracks().forEach((track) => track.stop());
+      } catch (_error) {
+        /* Ignore track shutdown errors. */
+      }
+      recording.stream = null;
+    }
+    if (state.recording === recording) state.recording = null;
+  }
+  if (dom.recordingBar) updateRecordingUI();
+  if (dom.composerForm) updateComposerUI();
+}
+
+function handleRecorderStop(recording) {
+  if (recording.stream) {
+    try {
+      recording.stream.getTracks().forEach((track) => track.stop());
+    } catch (_error) {
+      /* Ignore track shutdown errors. */
+    }
+    recording.stream = null;
+  }
+  if (state.recording !== recording) return; // cancelled or session ended
+  recording.active = false;
+  state.recording = null;
+  updateRecordingUI();
+  updateComposerUI();
+
+  if (recording.discard) return;
+  const elapsed = Number.isFinite(recording.durationMs)
+    ? recording.durationMs
+    : Date.now() - recording.startedAt;
+  const durationMs = Math.max(0, Math.min(MAX_VOICE_MS, Math.round(elapsed)));
+  const rawMime = recording.mime || "";
+  const mime = normalizeAudioMime(rawMime);
+  if (!mime) {
+    showToast("This browser recorded a format Reaper Chat can’t send. Try Chrome or Safari.", "error");
+    return;
+  }
+  const rawBlob = new Blob(recording.chunks, { type: mime });
+  if (rawBlob.size < 1 || durationMs < MIN_VOICE_MS) {
+    showToast("That recording was too short. Try holding on for at least a second.", "error");
+    return;
+  }
+  if (rawBlob.size > MAX_MEDIA_BYTES) {
+    showToast("That voice note is too large. Keep recordings under two minutes.", "error");
+    return;
+  }
+  const blob = rawBlob.type === mime ? rawBlob : new Blob([rawBlob], { type: mime });
+  setAttachment({
+    kind: "voice",
+    blob,
+    mime,
+    width: 0,
+    height: 0,
+    durationMs,
+    previewUrl: URL.createObjectURL(blob),
+  });
+}
+
+async function startVoiceRecording() {
+  if (!state.me || state.locking) return;
+  const current = state.recording;
+  if (current && (current.active || current.starting || current.finishing)) return;
+  if (!navigator.mediaDevices?.getUserMedia || typeof MediaRecorder === "undefined") {
+    showToast(
+      "Voice notes aren’t supported in this browser. Try Safari, Chrome or the installed app.",
+      "error",
+    );
+    return;
+  }
+  if (state.attachment) clearAttachment();
+
+  const recording = {
+    starting: true,
+    active: false,
+    recorder: null,
+    stream: null,
+    chunks: [],
+    startedAt: 0,
+    mime: "",
+    timer: null,
+    stopTimer: null,
+    finishing: false,
+    discard: false,
+    cancelled: false,
+  };
+  state.recording = recording;
+  updateRecordingUI();
+  updateComposerUI();
+  const sessionKey = state.me.key;
+
+  let stream;
+  try {
+    stream = await navigator.mediaDevices.getUserMedia({
+      audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
+    });
+  } catch (error) {
+    if (state.recording === recording) {
+      state.recording = null;
+      updateRecordingUI();
+      updateComposerUI();
+    }
+    const denied = error?.name === "NotAllowedError" || error?.name === "SecurityError";
+    showToast(
+      denied
+        ? "Microphone permission is blocked. Allow the microphone for this site and try again."
+        : "Couldn’t start the microphone. Check that it’s connected and try again.",
+      "error",
+    );
+    return;
+  }
+
+  if (
+    recording.cancelled ||
+    !state.me ||
+    state.me.key !== sessionKey ||
+    state.recording !== recording
+  ) {
+    try {
+      stream.getTracks().forEach((track) => track.stop());
+    } catch (_error) {
+      /* Ignore track shutdown errors. */
+    }
+    if (state.recording === recording) {
+      state.recording = null;
+      updateRecordingUI();
+      updateComposerUI();
+    }
+    return;
+  }
+
+  recording.stream = stream;
+  const preferredMime = pickVoiceMime();
+  let recorder;
+  try {
+    recorder = preferredMime
+      ? new MediaRecorder(stream, { mimeType: preferredMime })
+      : new MediaRecorder(stream);
+  } catch (_firstError) {
+    try {
+      recorder = new MediaRecorder(stream);
+    } catch (_secondError) {
+      stream.getTracks().forEach((track) => track.stop());
+      if (state.recording === recording) {
+        state.recording = null;
+        updateRecordingUI();
+        updateComposerUI();
+      }
+      showToast("Couldn’t start voice recording on this device. Try another browser.", "error");
+      return;
+    }
+  }
+
+  recording.recorder = recorder;
+  recording.mime = normalizeAudioMime(recorder.mimeType || preferredMime) || "";
+  recorder.addEventListener("dataavailable", (event) => {
+    if (event.data && event.data.size > 0) recording.chunks.push(event.data);
+  });
+  recorder.addEventListener("error", (event) => {
+    console.warn(
+      "[ReaperChat] Voice recorder error:",
+      event?.error?.name || event?.error?.message || "unknown",
+    );
+    recording.discard = true;
+    if (state.recording === recording) {
+      state.recording = null;
+      updateRecordingUI();
+      updateComposerUI();
+    }
+    showToast("Voice recording stopped unexpectedly. Try again.", "error");
+  });
+  recorder.addEventListener("stop", () => handleRecorderStop(recording));
+
+  try {
+    recorder.start();
+  } catch (_error) {
+    stream.getTracks().forEach((track) => track.stop());
+    if (state.recording === recording) {
+      state.recording = null;
+      updateRecordingUI();
+      updateComposerUI();
+    }
+    showToast("Couldn’t start voice recording on this device. Try another browser.", "error");
+    return;
+  }
+
+  recording.starting = false;
+  recording.active = true;
+  recording.startedAt = Date.now();
+  updateRecordingUI();
+  updateComposerUI();
+  recording.timer = window.setInterval(updateRecordingUI, 200);
+  recording.stopTimer = window.setTimeout(() => finishVoiceRecording(), MAX_VOICE_MS);
+}
+
+function finishVoiceRecording() {
+  const recording = state.recording;
+  if (!recording) return;
+  if (recording.starting) {
+    recording.cancelled = true;
+    recording.discard = true;
+    return;
+  }
+  if (recording.finishing) return;
+  if (!recording.recorder || recording.recorder.state === "inactive") {
+    state.recording = null;
+    updateRecordingUI();
+    updateComposerUI();
+    return;
+  }
+  recording.finishing = true;
+  if (recording.timer) {
+    clearInterval(recording.timer);
+    recording.timer = null;
+  }
+  if (recording.stopTimer) {
+    clearTimeout(recording.stopTimer);
+    recording.stopTimer = null;
+  }
+  recording.durationMs = Math.max(
+    0,
+    Math.min(MAX_VOICE_MS, Date.now() - recording.startedAt),
+  );
+  updateComposerUI();
+  try {
+    recording.recorder.stop();
+  } catch (_error) {
+    handleRecorderStop(recording);
+  }
+}
+
+function cancelVoiceRecording() {
+  const recording = state.recording;
+  if (!recording) return;
+  recording.cancelled = true;
+  recording.discard = true;
+  if (recording.starting) {
+    // getUserMedia may still resolve; startVoiceRecording checks cancelled.
+    return;
+  }
+  recording.finishing = false;
+  if (recording.timer) {
+    clearInterval(recording.timer);
+    recording.timer = null;
+  }
+  if (recording.stopTimer) {
+    clearTimeout(recording.stopTimer);
+    recording.stopTimer = null;
+  }
+  if (recording.recorder && recording.recorder.state !== "inactive") {
+    try {
+      recording.recorder.stop();
+    } catch (_error) {
+      handleRecorderStop(recording);
+    }
+  } else {
+    if (recording.stream) {
+      recording.stream.getTracks().forEach((track) => track.stop());
+      recording.stream = null;
+    }
+    if (state.recording === recording) state.recording = null;
+    updateRecordingUI();
+    updateComposerUI();
+  }
+}
+
+function loadImageSource(url) {
+  return new Promise((resolve, reject) => {
+    const image = new Image();
+    image.decoding = "async";
+    image.onload = () => resolve(image);
+    image.onerror = () => reject(new Error("decode"));
+    image.src = url;
+  });
+}
+
+function encodeJpeg(image, width, height, quality) {
+  const canvas = document.createElement("canvas");
+  canvas.width = width;
+  canvas.height = height;
+  const context = canvas.getContext("2d");
+  if (!context) throw new Error("canvas");
+  context.fillStyle = "#ffffff";
+  context.fillRect(0, 0, width, height);
+  context.imageSmoothingEnabled = true;
+  context.imageSmoothingQuality = "high";
+  context.drawImage(image, 0, 0, width, height);
+  return new Promise((resolve, reject) => {
+    canvas.toBlob(
+      (blob) => (blob ? resolve(blob) : reject(new Error("encode"))),
+      "image/jpeg",
+      quality,
+    );
+  });
+}
+
+async function prepareImageAttachment(file) {
+  const reportType = String(file?.type || "").toLowerCase();
+  if (!file) throw new Error("missing");
+  if (reportType === "image/svg+xml") throw new Error("unsupported");
+  if (reportType && !reportType.startsWith("image/")) throw new Error("type");
+  const objectUrl = URL.createObjectURL(file);
+  try {
+    const image = await loadImageSource(objectUrl);
+    const sourceWidth = image.naturalWidth || image.width;
+    const sourceHeight = image.naturalHeight || image.height;
+    if (!sourceWidth || !sourceHeight) throw new Error("decode");
+
+    const longest = Math.max(sourceWidth, sourceHeight);
+    const scale = Math.min(1, MAX_IMAGE_DIMENSION / longest);
+    let width = Math.max(1, Math.round(sourceWidth * scale));
+    let height = Math.max(1, Math.round(sourceHeight * scale));
+    let quality = IMAGE_QUALITY_START;
+    let blob = await encodeJpeg(image, width, height, quality);
+
+    while (blob.size > IMAGE_TARGET_BYTES && quality > IMAGE_QUALITY_MIN) {
+      quality = Math.max(IMAGE_QUALITY_MIN, quality - 0.07);
+      blob = await encodeJpeg(image, width, height, quality);
+    }
+    for (let pass = 0; blob.size > IMAGE_TARGET_BYTES && pass < 6; pass += 1) {
+      width = Math.max(1, Math.round(width * 0.82));
+      height = Math.max(1, Math.round(height * 0.82));
+      quality = Math.max(IMAGE_QUALITY_MIN, quality - 0.04);
+      blob = await encodeJpeg(image, width, height, quality);
+    }
+    if (blob.size > MAX_MEDIA_BYTES) throw new Error("large");
+    return {
+      kind: "image",
+      blob,
+      mime: "image/jpeg",
+      width,
+      height,
+      durationMs: 0,
+      previewUrl: URL.createObjectURL(blob),
+    };
+  } finally {
+    URL.revokeObjectURL(objectUrl);
+  }
+}
+
+async function handleImageSelection(event) {
+  const input = event.target;
+  const file = input.files?.[0] ?? null;
+  try {
+    input.value = "";
+  } catch (_error) {
+    /* Clearing the picker lets the same file be chosen twice. */
+  }
+  if (!file || !state.me) return;
+  if (file.size > MAX_IMAGE_FILE_BYTES) {
+    showToast("That photo is too large. Choose one under 45 MB.", "error");
+    return;
+  }
+  const sessionKey = state.me.key;
+  dom.imageButton.disabled = true;
+  try {
+    const prepared = await prepareImageAttachment(file);
+    if (!state.me || state.me.key !== sessionKey) {
+      URL.revokeObjectURL(prepared.previewUrl);
+      return;
+    }
+    setAttachment(prepared);
+  } catch (error) {
+    console.warn("[ReaperChat] Photo preparation failed:", error?.message || error);
+    showToast("Couldn’t prepare that photo. Try a JPEG, PNG or WebP image.", "error");
+  } finally {
+    updateRecordingUI();
+    updateComposerUI();
+  }
+}
+
+function handleImageButtonClick() {
+  if (!state.me || state.recording?.active || state.recording?.starting) return;
+  dom.imageInput.click();
+}
+
+function handleVoiceButtonClick() {
+  if (!state.me) return;
+  if (state.recording?.active) {
+    finishVoiceRecording();
+    return;
+  }
+  if (state.recording?.starting || state.recording?.finishing) return;
+  void startVoiceRecording();
+}
+
 function updateComposerUI() {
   const value = dom.composerInput.value;
   const hasText = value.trim().length > 0;
-  dom.sendButton.disabled = !state.me || !hasText;
+  const recording = state.recording;
+  const recordingBusy = Boolean(recording && (recording.active || recording.starting));
+  const finishing = Boolean(recording?.finishing);
+  dom.sendButton.disabled =
+    !state.me || (!hasText && !state.attachment) || recordingBusy || finishing;
+  dom.imageButton.disabled = !state.me || recordingBusy;
+  dom.voiceButton.disabled = !state.me || finishing;
+  dom.imageInput.disabled = recordingBusy;
   const length = value.length;
   dom.charCount.hidden = length < CHAR_COUNT_THRESHOLD;
   dom.charCount.textContent = `${length}/${MAX_MESSAGE_LENGTH}`;
@@ -1225,20 +1887,60 @@ function handleComposerFocus() {
 
 function sendMessageFromComposer() {
   if (!state.me || state.authBusy) return;
+  if (state.recording?.active || state.recording?.starting || state.recording?.finishing) return;
   const text = dom.composerInput.value.replace(/\r\n/g, "\n").trim();
-  if (!text) return;
+  const attachment = state.attachment;
+  if (!text && !attachment) return;
   if (text.length > MAX_MESSAGE_LENGTH) {
     showToast("Messages can be at most 4000 characters.", "error");
+    return;
+  }
+  if (attachment && attachment.blob.size > MAX_MEDIA_BYTES) {
+    showToast("Attachments can be at most 6 MB.", "error");
     return;
   }
 
   const id = makeId();
   const now = Date.now();
+  let media = null;
+  let localBlob = null;
+  let localMediaUrl = null;
+  let uploadLabel = "Sending…";
+  if (attachment) {
+    const mediaId = makeId();
+    const chunkCount = Math.max(1, Math.ceil(attachment.blob.size / MEDIA_CHUNK_BYTES));
+    media = {
+      id: mediaId,
+      kind: attachment.kind,
+      mime: attachment.mime,
+      size: attachment.blob.size,
+      chunkCount,
+      width: attachment.width,
+      height: attachment.height,
+      durationMs: attachment.durationMs,
+    };
+    localBlob = attachment.blob;
+    localMediaUrl = attachment.previewUrl;
+    uploadLabel =
+      attachment.kind === "image" ? "Sending photo…" : "Sending voice note…";
+    state.mediaCache.set(mediaId, {
+      status: "ready",
+      url: attachment.previewUrl,
+      blob: attachment.blob,
+      mime: attachment.mime,
+    });
+    state.attachment = null;
+    resetAttachmentUI();
+  }
   const localMessage = {
     id,
     senderKey: state.me.key,
     senderName: state.me.name,
     text,
+    media,
+    localBlob,
+    localMediaUrl,
+    uploadLabel,
     createdAt: new Date(now),
     createdAtMs: now,
     reactions: {},
@@ -1261,7 +1963,28 @@ function sendMessageFromComposer() {
 async function deliverMessage(id, text) {
   let request;
   try {
-    request = state.backend.sendMessage({ id, text });
+    const pending = state.pending.get(id);
+    const media = pending?.media ?? null;
+    const blob = pending?.localBlob ?? null;
+    const onProgress = media
+      ? (done, total) => {
+          const current = state.pending.get(id);
+          if (!current) return;
+          const percent = total > 0 ? Math.round((done / total) * 100) : 0;
+          const label =
+            current.media?.kind === "image"
+              ? `Uploading photo… ${percent}%`
+              : `Uploading voice note… ${percent}%`;
+          current.uploadLabel = done >= total ? "Sending…" : label;
+          updatePendingReceipt(id, current.uploadLabel);
+        }
+      : null;
+    request = state.backend.sendMessage({
+      id,
+      text,
+      media: media ? { ...media, blob } : null,
+      onProgress,
+    });
     state.inFlightSends.add(request);
     await request;
   } catch (error) {
@@ -1284,8 +2007,26 @@ function retryFailedMessage(id) {
   if (!failed) return;
   state.failed.delete(id);
   const now = Date.now();
+  let media = failed.media ?? null;
+  if (media && failed.localBlob) {
+    // Uploaded chunks are write-once, so a retry uses a fresh media id and
+    // leaves any orphaned partial upload unreferenced.
+    media = { ...media, id: makeId() };
+    state.mediaCache.set(media.id, {
+      status: "ready",
+      url: failed.localMediaUrl,
+      blob: failed.localBlob,
+      mime: media.mime,
+    });
+  }
   const retry = {
     ...failed,
+    media,
+    uploadLabel: failed.media
+      ? failed.media.kind === "image"
+        ? "Sending photo…"
+        : "Sending voice note…"
+      : "Sending…",
     createdAt: new Date(now),
     createdAtMs: now,
     pending: true,
@@ -1477,7 +2218,8 @@ function makeReceipt(message, isLastOutgoing) {
 
   if (message.pending) {
     const receipt = makeElement("div", "receipt");
-    receipt.textContent = "Sending…";
+    receipt.dataset.role = "pending";
+    receipt.textContent = message.uploadLabel || "Sending…";
     return receipt;
   }
 
@@ -1496,11 +2238,288 @@ function makeReceipt(message, isLastOutgoing) {
   return receipt;
 }
 
+function updatePendingReceipt(messageId, label) {
+  const row = findRowElement(messageId);
+  const receipt = row?.querySelector('.receipt[data-role="pending"]');
+  if (!receipt) return;
+  receipt.textContent = label;
+}
+
 function makeSeparator(date) {
   const separator = makeElement("div", "time-separator");
   separator.setAttribute("role", "separator");
   separator.append(makeElement("span", "", formatSeparator(date, new Date())));
   return separator;
+}
+
+function findDisplayedMessage(messageId) {
+  return (
+    state.messages.get(messageId) ??
+    state.pending.get(messageId) ??
+    state.failed.get(messageId) ??
+    null
+  );
+}
+
+function makeMediaFrame(message) {
+  const media = message.media;
+  const frame = makeElement("div", "media-frame");
+  frame.classList.add(
+    media.kind === "image" ? "media-frame-image" : "media-frame-voice",
+  );
+  frame.dataset.mediaId = media.id;
+  frame.dataset.kind = media.kind;
+  if (media.kind === "image" && media.width > 0 && media.height > 0) {
+    const ratio = Math.min(2.4, Math.max(0.6, media.width / media.height));
+    frame.style.setProperty("--media-ratio", String(ratio));
+  }
+  return frame;
+}
+
+function getMediaState(media) {
+  const cached = state.mediaCache.get(media.id);
+  if (cached) return cached;
+  const entry = { status: "loading", url: null, blob: null, mime: media.mime };
+  state.mediaCache.set(media.id, entry);
+  const sessionKey = state.me?.key ?? null;
+  Promise.resolve()
+    .then(() => state.backend.loadMedia(media))
+    .then((blob) => {
+      if (state.mediaCache.get(media.id) !== entry) return;
+      if (!state.me || state.me.key !== sessionKey) return;
+      entry.blob = blob;
+      entry.mime = blob.type || media.mime;
+      entry.url = URL.createObjectURL(blob);
+      entry.status = "ready";
+      paintMediaFrames(media.id);
+    })
+    .catch((error) => {
+      if (state.mediaCache.get(media.id) !== entry) return;
+      console.warn(
+        "[ReaperChat] Attachment load failed:",
+        error?.code || error?.message || error,
+      );
+      entry.status = "error";
+      entry.error = error;
+      paintMediaFrames(media.id);
+    });
+  return entry;
+}
+
+function paintMediaFrames(mediaId) {
+  dom.messageList.querySelectorAll(".media-frame").forEach((frame) => {
+    if (frame.dataset.mediaId !== mediaId) return;
+    const row = frame.closest(".message-row");
+    const message = findDisplayedMessage(row?.dataset.messageId);
+    if (!message?.media || message.media.id !== mediaId) return;
+    const entry = state.mediaCache.get(mediaId) ?? { status: "loading" };
+    paintMediaFrame(frame, message, entry);
+  });
+}
+
+function paintMediaFrame(frame, message, entry) {
+  const media = message.media;
+  if (!entry || entry.status === "loading") {
+    const loading = makeElement("div", "media-loading");
+    loading.append(makeElement("span", "spinner"));
+    loading.append(
+      makeElement("span", "", media.kind === "image" ? "Loading photo…" : "Loading voice note…"),
+    );
+    frame.replaceChildren(loading);
+    return;
+  }
+  if (entry.status === "error") {
+    const box = makeElement("div", "media-error");
+    box.append(makeElement("span", "media-error-text", "Couldn’t load this attachment."));
+    const retry = makeElement("button", "media-retry", "Retry");
+    retry.type = "button";
+    retry.dataset.action = "media-retry";
+    retry.setAttribute(
+      "aria-label",
+      media.kind === "image" ? "Retry loading photo" : "Retry loading voice note",
+    );
+    box.append(retry);
+    frame.replaceChildren(box);
+    return;
+  }
+  if (media.kind === "image") {
+    const button = makeElement("button", "media-image-button");
+    button.type = "button";
+    button.dataset.action = "media-image";
+    button.setAttribute(
+      "aria-label",
+      message.text ? `Open photo: ${message.text}` : "Open photo",
+    );
+    button.title = "Open photo";
+    const image = makeElement("img", "media-image-el");
+    image.src = entry.url;
+    image.alt = message.text ? `Photo: ${message.text}` : "Shared photo";
+    image.decoding = "async";
+    if (media.width > 0) image.width = media.width;
+    if (media.height > 0) image.height = media.height;
+    button.append(image);
+    frame.replaceChildren(button);
+    return;
+  }
+  frame.replaceChildren(makeVoicePlayer(media, entry));
+}
+
+function makeVoicePlayer(media, entry) {
+  const player = makeElement("div", "voice-player");
+  const toggle = makeElement("button", "voice-toggle");
+  toggle.type = "button";
+  toggle.dataset.action = "voice-toggle";
+  toggle.setAttribute("aria-label", "Play voice note");
+  toggle.title = "Play voice note";
+  toggle.innerHTML = icon("play");
+
+  const barsWrap = makeElement("div", "voice-bars");
+  barsWrap.setAttribute("aria-hidden", "true");
+  const bars = [];
+  let seed = 0;
+  for (let index = 0; index < media.id.length; index += 1) {
+    seed = (seed * 31 + media.id.charCodeAt(index)) >>> 0;
+  }
+  for (let index = 0; index < 26; index += 1) {
+    seed = (seed * 1664525 + 1013904223) >>> 0;
+    const bar = makeElement("span", `voice-bar vh${1 + (seed % 5)}`);
+    bars.push(bar);
+    barsWrap.append(bar);
+  }
+  const duration = makeElement("span", "voice-duration", formatDuration(media.durationMs));
+  const audio = makeElement("audio", "voice-audio");
+  audio.preload = "metadata";
+  audio.src = entry.url;
+  audio.dataset.mediaId = media.id;
+  let playbackFailed = false;
+
+  const updateProgress = () => {
+    const knownDuration =
+      Number.isFinite(audio.duration) && audio.duration > 0
+        ? audio.duration
+        : media.durationMs / 1000;
+    const ratio =
+      knownDuration > 0 ? Math.min(1, Math.max(0, audio.currentTime / knownDuration)) : 0;
+    const played = Math.round(ratio * bars.length);
+    bars.forEach((bar, index) => bar.classList.toggle("is-played", index < played));
+  };
+  const setPlaying = (playing) => {
+    toggle.innerHTML = icon(playing ? "pause" : "play");
+    const label = playing ? "Pause voice note" : "Play voice note";
+    toggle.setAttribute("aria-label", label);
+    toggle.title = label;
+    toggle.classList.toggle("is-playing", playing);
+    player.classList.toggle("is-playing", playing);
+  };
+
+  toggle.addEventListener("click", () => {
+    if (playbackFailed) {
+      showToast("This voice note can’t be played in this browser.", "error");
+      return;
+    }
+    if (audio.paused || audio.ended) {
+      dom.messageList.querySelectorAll("audio.voice-audio").forEach((other) => {
+        if (other !== audio && !other.paused) other.pause();
+      });
+      if (audio.ended) audio.currentTime = 0;
+      const attempt = audio.play();
+      if (attempt?.catch) {
+        attempt.catch(() => {
+          showToast("Couldn’t play this voice note. Tap play once more.", "error");
+        });
+      }
+    } else {
+      audio.pause();
+    }
+  });
+  audio.addEventListener("play", () => setPlaying(true));
+  audio.addEventListener("pause", () => {
+    setPlaying(false);
+    updateProgress();
+  });
+  audio.addEventListener("ended", () => {
+    setPlaying(false);
+    updateProgress();
+  });
+  audio.addEventListener("timeupdate", updateProgress);
+  audio.addEventListener("loadedmetadata", () => {
+    updateProgress();
+  });
+  audio.addEventListener("error", () => {
+    playbackFailed = true;
+    setPlaying(false);
+  });
+
+  player.append(toggle, barsWrap, duration, audio);
+  return player;
+}
+
+function hydrateMediaElements() {
+  dom.messageList.querySelectorAll(".media-frame").forEach((frame) => {
+    const row = frame.closest(".message-row");
+    const message = findDisplayedMessage(row?.dataset.messageId);
+    if (!message?.media) return;
+    const entry = getMediaState(message.media);
+    paintMediaFrame(frame, message, entry);
+  });
+}
+
+function retryMediaLoad(messageId) {
+  const message = findDisplayedMessage(messageId);
+  if (!message?.media) return;
+  const cached = state.mediaCache.get(message.media.id);
+  if (cached?.url) URL.revokeObjectURL(cached.url);
+  state.mediaCache.delete(message.media.id);
+  getMediaState(message.media);
+  paintMediaFrames(message.media.id);
+}
+
+function releaseMediaCache() {
+  if (dom.messageList) {
+    dom.messageList.querySelectorAll("audio.voice-audio").forEach((audio) => {
+      try {
+        audio.pause();
+        audio.removeAttribute("src");
+      } catch (_error) {
+        /* Ignore teardown errors. */
+      }
+    });
+  }
+  const urls = new Set();
+  for (const entry of state.mediaCache.values()) {
+    if (entry?.url) urls.add(entry.url);
+  }
+  urls.forEach((url) => URL.revokeObjectURL(url));
+  state.mediaCache.clear();
+}
+
+function captureVoicePlayback() {
+  const active = Array.from(dom.messageList.querySelectorAll("audio.voice-audio")).find(
+    (audio) => !audio.paused && !audio.ended,
+  );
+  if (!active) return null;
+  return { mediaId: active.dataset.mediaId, time: active.currentTime || 0 };
+}
+
+function restoreVoicePlayback(saved) {
+  if (!saved) return;
+  const frame = Array.from(dom.messageList.querySelectorAll(".media-frame")).find(
+    (candidate) => candidate.dataset.mediaId === saved.mediaId,
+  );
+  const audio = frame?.querySelector("audio.voice-audio");
+  if (!audio) return;
+  const apply = () => {
+    try {
+      const max = Number.isFinite(audio.duration) && audio.duration > 0 ? audio.duration : saved.time;
+      audio.currentTime = Math.min(saved.time, max);
+    } catch (_error) {
+      /* Seeking may be unavailable until metadata is ready. */
+    }
+    const attempt = audio.play();
+    if (attempt?.catch) attempt.catch(() => {});
+  };
+  if (audio.readyState >= 1) apply();
+  else audio.addEventListener("loadedmetadata", apply, { once: true });
 }
 
 function makeMessageRow(message, { groupStart, groupEnd, isLastOutgoing }) {
@@ -1515,12 +2534,31 @@ function makeMessageRow(message, { groupStart, groupEnd, isLastOutgoing }) {
 
   const stack = makeElement("div", "bubble-stack");
   const bubble = makeElement("div", "bubble");
-  bubble.textContent = message.text;
   bubble.dir = "auto";
   const senderLabel = mine ? "You" : message.senderName || state.other.name;
   const fullTimeLabel = formatSeparator(message.createdAt, new Date());
   bubble.title = `${senderLabel} · ${fullTimeLabel}`;
-  bubble.setAttribute("aria-label", `${senderLabel}, ${fullTimeLabel}: ${message.text}`);
+  if (message.media) {
+    bubble.classList.add(
+      "has-media",
+      message.media.kind === "image" ? "has-image" : "has-voice",
+    );
+    bubble.append(makeMediaFrame(message));
+    if (message.text) {
+      const caption = makeElement("div", "media-caption", message.text);
+      caption.dir = "auto";
+      bubble.append(caption);
+    }
+    const description =
+      message.media.kind === "image" ? "Photo" : "Voice note";
+    bubble.setAttribute(
+      "aria-label",
+      `${senderLabel}, ${fullTimeLabel}: ${description}${message.text ? `, ${message.text}` : ""}`,
+    );
+  } else {
+    bubble.textContent = message.text;
+    bubble.setAttribute("aria-label", `${senderLabel}, ${fullTimeLabel}: ${message.text}`);
+  }
   stack.append(bubble);
 
   const reactions = makeReactionBar(message);
@@ -1618,8 +2656,11 @@ function renderMessages({ forceBottom = false, behavior = "smooth" } = {}) {
     previous = message;
   }
 
+  const playingVoice = captureVoicePlayback();
   dom.messageList.replaceChildren(fragment);
   state.animateIds.clear();
+  hydrateMediaElements();
+  restoreVoicePlayback(playingVoice);
 
   if (stick) {
     scrollToBottom(behavior, true);
@@ -1643,12 +2684,33 @@ function renderMessages({ forceBottom = false, behavior = "smooth" } = {}) {
   }
 
   if (state.returnFocusMessageId) {
-    const row = findRowElement(state.returnFocusMessageId);
-    const trigger = row?.querySelector(".react-trigger");
+    const focusMessageId = state.returnFocusMessageId;
     state.returnFocusMessageId = null;
-    if (trigger) {
-      requestAnimationFrame(() => trigger.focus({ preventScroll: true }));
+    // A dialog owns focus while it is open; don't pull focus back into the
+    // timeline behind it when a reaction snapshot re-renders the rows.
+    if (dom.lightbox.hidden && dom.appPanel.hidden) {
+      const row = findRowElement(focusMessageId);
+      const trigger = row?.querySelector(".react-trigger");
+      if (trigger) {
+        requestAnimationFrame(() => trigger.focus({ preventScroll: true }));
+      }
     }
+  }
+
+  // If a snapshot re-rendered the timeline while a dialog was open, keep focus
+  // inside that dialog instead of letting it fall back to <body>.
+  if (!dom.lightbox.hidden && !dom.lightbox.contains(document.activeElement)) {
+    requestAnimationFrame(() => {
+      if (!dom.lightbox.hidden && !dom.lightbox.contains(document.activeElement)) {
+        dom.lightboxClose?.focus({ preventScroll: true });
+      }
+    });
+  } else if (!dom.appPanel.hidden && !dom.appPanel.contains(document.activeElement)) {
+    requestAnimationFrame(() => {
+      if (!dom.appPanel.hidden && !dom.appPanel.contains(document.activeElement)) {
+        dom.appPanelClose?.focus({ preventScroll: true });
+      }
+    });
   }
 }
 
@@ -1809,6 +2871,417 @@ function clearToasts() {
 }
 
 // ---------------------------------------------------------------------------
+// Install panel, notifications and photo lightbox
+// ---------------------------------------------------------------------------
+
+function notificationSummary(message, max = 160) {
+  if (!message) return "New message";
+  const text = String(message.text || "").replace(/\s+/g, " ").trim();
+  if (message.media) {
+    const base = message.media.kind === "image" ? "Photo" : "Voice note";
+    return text ? `${base}: ${truncate(text, max)}` : base;
+  }
+  return truncate(text || "New message", max);
+}
+
+function notificationsActive() {
+  return (
+    state.notificationsWanted &&
+    "Notification" in window &&
+    Notification.permission === "granted"
+  );
+}
+
+function maybeNotifyIncoming(count, message) {
+  if (!state.me || !message || !notificationsActive()) return;
+  if (document.visibilityState !== "hidden" && document.hasFocus()) return;
+  const sender = message.senderName || state.other.name;
+  const title =
+    count > 1
+      ? `${count} new messages from ${state.other.name}`
+      : `${sender} sent you a message`;
+  const body =
+    count > 1
+      ? `Latest: ${notificationSummary(message, 140)}`
+      : notificationSummary(message, 140);
+  void showSystemNotification(title, {
+    body,
+    tag: "reaperchat-message",
+    renotify: true,
+    data: { url: new URL("./", window.location.href).href },
+  });
+}
+
+function systemNotificationPayload(options = {}) {
+  const iconUrl = new URL("./assets/icon-192.png", window.location.href).href;
+  const payload = {
+    icon: iconUrl,
+    badge: iconUrl,
+    ...options,
+  };
+  const target =
+    typeof options.data?.url === "string" && options.data.url
+      ? options.data.url
+      : new URL("./", window.location.href).href;
+  payload.data = { ...(options.data || {}), url: target };
+  return payload;
+}
+
+async function showSystemNotification(title, options = {}) {
+  const payload = systemNotificationPayload(options);
+  if ("serviceWorker" in navigator) {
+    try {
+      const registration = await Promise.race([
+        navigator.serviceWorker.ready,
+        new Promise((resolve) => window.setTimeout(() => resolve(null), 1800)),
+      ]);
+      if (registration?.showNotification) {
+        await registration.showNotification(title, payload);
+        return true;
+      }
+    } catch (error) {
+      console.warn(
+        "[ReaperChat] Service-worker notification failed:",
+        error?.name || error?.message || error,
+      );
+    }
+  }
+  try {
+    const notification = new Notification(title, payload);
+    notification.onclick = () => {
+      window.focus();
+      notification.close();
+    };
+    return true;
+  } catch (error) {
+    console.warn("[ReaperChat] Notification unavailable:", error?.name || error?.message || error);
+    return false;
+  }
+}
+
+function isStandaloneDisplay() {
+  return (
+    Boolean(window.matchMedia?.("(display-mode: standalone)")?.matches) ||
+    window.navigator.standalone === true
+  );
+}
+
+function isIOSDevice() {
+  return (
+    /iPad|iPhone|iPod/.test(navigator.userAgent || "") ||
+    (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1)
+  );
+}
+
+function updateInstallUI() {
+  if (!dom.installStatus || !dom.installButton) return;
+  if (isStandaloneDisplay()) {
+    dom.installStatus.textContent =
+      "Reaper Chat is installed on this device. Open it from your home screen or app list.";
+    dom.installButton.hidden = true;
+    return;
+  }
+  if (state.installPrompt) {
+    dom.installStatus.textContent =
+      "Install Reaper Chat for a full-screen app icon and faster access.";
+    dom.installButton.textContent = "Install app";
+    dom.installButton.hidden = false;
+    return;
+  }
+  dom.installButton.hidden = true;
+  if (isIOSDevice()) {
+    dom.installStatus.textContent =
+      "On iPhone or iPad: open this page in Safari, tap Share, then choose Add to Home Screen.";
+  } else {
+    dom.installStatus.textContent =
+      "Open your browser menu and choose Install app or Add to Home screen. Chrome and Edge also show an install icon in the address bar.";
+  }
+}
+
+function updateNotificationUI() {
+  if (!dom.notificationStatus || !dom.notificationToggle) return;
+  const toggle = dom.notificationToggle;
+  const test = dom.testNotificationButton;
+  const ios = isIOSDevice();
+  const standalone = isStandaloneDisplay();
+  dom.notificationNote.textContent =
+    "Notifications are generated while Reaper Chat is open or active in the background. Alerts while the app is completely closed need a push service, which is not set up yet. On iPhone and iPad, notifications work after installing the app to the Home Screen on iOS 16.4 or later.";
+
+  if (!("Notification" in window)) {
+    dom.notificationStatus.textContent = ios
+      ? "On iPhone or iPad, notifications work after adding Reaper Chat to your Home Screen (iOS 16.4 or later) and opening the installed app."
+      : "This browser doesn’t support notifications here. Try Chrome, Edge, Safari or the installed app.";
+    toggle.hidden = true;
+    test.hidden = true;
+    updateAppButtonDot();
+    return;
+  }
+  if (ios && !standalone) {
+    dom.notificationStatus.textContent =
+      "First add Reaper Chat to your Home Screen (Share → Add to Home Screen), open the installed app, then turn notifications on here (iOS 16.4 or later).";
+    toggle.hidden = true;
+    test.hidden = true;
+    updateAppButtonDot();
+    return;
+  }
+
+  const permission = Notification.permission;
+  toggle.hidden = false;
+  toggle.disabled = false;
+  if (permission === "denied") {
+    dom.notificationStatus.textContent =
+      "Notifications are blocked for this site. Open your browser’s site settings (the lock or tune icon in the address bar), allow notifications, then come back.";
+    toggle.hidden = true;
+    test.hidden = true;
+  } else if (permission === "granted" && state.notificationsWanted) {
+    dom.notificationStatus.textContent =
+      "On — new messages alert you while Reaper Chat is open or active in the background.";
+    toggle.textContent = "Turn off";
+    toggle.setAttribute("aria-pressed", "true");
+    test.hidden = false;
+  } else if (permission === "granted") {
+    dom.notificationStatus.textContent =
+      "Off. Turn notifications back on whenever you like.";
+    toggle.textContent = "Turn on notifications";
+    toggle.setAttribute("aria-pressed", "false");
+    test.hidden = true;
+  } else {
+    dom.notificationStatus.textContent =
+      "Get an alert when a new message arrives while Reaper Chat is open or active in the background.";
+    toggle.textContent = "Enable notifications";
+    toggle.setAttribute("aria-pressed", "false");
+    test.hidden = true;
+  }
+  updateAppButtonDot();
+}
+
+function updateAppPanel() {
+  if (!dom.appPanel) return;
+  updateInstallUI();
+  updateNotificationUI();
+  updateAppButtonDot();
+}
+
+function updateAppButtonDot() {
+  if (!dom.appButtonDot) return;
+  const granted = "Notification" in window && Notification.permission === "granted";
+  const show = Boolean(state.me) && !state.appPanelSeen && !(state.notificationsWanted && granted);
+  dom.appButtonDot.hidden = !show;
+}
+
+function openAppPanel() {
+  if (!state.me || !dom.appPanel) return;
+  state.appPanelReturnFocus =
+    document.activeElement instanceof HTMLElement ? document.activeElement : null;
+  closeReactionPicker();
+  dom.appPanel.hidden = false;
+  state.appPanelSeen = true;
+  persistPanelSeen();
+  updateAppPanel();
+  requestAnimationFrame(() => dom.appPanelClose?.focus({ preventScroll: true }));
+}
+
+function closeAppPanel({ restoreFocus = true } = {}) {
+  if (!dom.appPanel) return;
+  const wasOpen = !dom.appPanel.hidden;
+  dom.appPanel.hidden = true;
+  const target = state.appPanelReturnFocus;
+  state.appPanelReturnFocus = null;
+  if (wasOpen && restoreFocus && target?.isConnected) {
+    requestAnimationFrame(() => target.focus({ preventScroll: true }));
+  }
+}
+
+async function handleNotificationToggle() {
+  if (!("Notification" in window)) return;
+  const button = dom.notificationToggle;
+  if (Notification.permission === "denied") {
+    updateNotificationUI();
+    return;
+  }
+  if (Notification.permission === "default") {
+    if (button.disabled) return;
+    button.disabled = true;
+    try {
+      const permission = await Notification.requestPermission();
+      if (permission === "granted") {
+        state.notificationsWanted = true;
+        persistNotificationsWanted(true);
+        const shown = await showSystemNotification(
+          "Reaper Chat notifications are on",
+          {
+            body: "You’ll get an alert when a new message arrives while the app is open or active in the background.",
+            tag: "reaperchat-welcome",
+          },
+        );
+        if (!shown) {
+          showToast("Notifications are enabled, but your device didn’t display the confirmation.");
+        }
+      } else if (permission === "denied") {
+        showToast(
+          "Notifications are blocked. Allow them in your browser’s site settings.",
+          "error",
+        );
+      }
+    } catch (_error) {
+      showToast(
+        "Couldn’t request notification permission. Try again from the installed app.",
+        "error",
+      );
+    } finally {
+      button.disabled = false;
+    }
+  } else if (Notification.permission === "granted") {
+    state.notificationsWanted = !state.notificationsWanted;
+    persistNotificationsWanted(state.notificationsWanted);
+    showToast(
+      state.notificationsWanted
+        ? "Notifications turned on."
+        : "Notifications turned off on this device.",
+    );
+  }
+  updateNotificationUI();
+  updateAppButtonDot();
+}
+
+async function handleTestNotification() {
+  if (!("Notification" in window) || Notification.permission !== "granted") {
+    updateNotificationUI();
+    return;
+  }
+  const ok = await showSystemNotification("Reaper Chat test notification", {
+    body: `Hi ${state.me?.name || "there"} — notifications are working on this device.`,
+    tag: "reaperchat-test",
+  });
+  showToast(
+    ok ? "Test notification sent." : "Couldn’t show a notification on this device.",
+    ok ? "info" : "error",
+  );
+}
+
+function handleBeforeInstallPrompt(event) {
+  event.preventDefault();
+  state.installPrompt = event;
+  updateInstallUI();
+}
+
+function handleAppInstalled() {
+  state.installPrompt = null;
+  updateInstallUI();
+  showToast("Reaper Chat was installed on this device.");
+}
+
+async function handleInstallClick() {
+  const prompt = state.installPrompt;
+  if (!prompt) return;
+  dom.installButton.disabled = true;
+  try {
+    const result = prompt.prompt();
+    let outcome = "unknown";
+    if (prompt.userChoice?.then) {
+      outcome = (await prompt.userChoice)?.outcome ?? "unknown";
+    } else if (result?.then) {
+      outcome = (await result)?.outcome ?? "unknown";
+    }
+    if (outcome === "accepted") {
+      showToast("Installing Reaper Chat…");
+    }
+    state.installPrompt = null;
+  } catch (_error) {
+    state.installPrompt = null;
+    showToast(
+      "Couldn’t open the install prompt. Use your browser menu to install Reaper Chat.",
+      "error",
+    );
+  } finally {
+    dom.installButton.disabled = false;
+    updateInstallUI();
+  }
+}
+
+function lightboxStamp(date) {
+  const value = date instanceof Date && !Number.isNaN(date.getTime()) ? date : new Date();
+  const pad = (part) => String(part).padStart(2, "0");
+  return `${value.getFullYear()}-${pad(value.getMonth() + 1)}-${pad(value.getDate())}-${pad(
+    value.getHours(),
+  )}-${pad(value.getMinutes())}`;
+}
+
+function openLightbox(messageId) {
+  const message = findDisplayedMessage(messageId);
+  const media = message?.media;
+  if (!message || !media || media.kind !== "image") return;
+  const entry = state.mediaCache.get(media.id);
+  if (!entry || entry.status !== "ready" || !entry.url) return;
+  state.lightboxReturnFocus =
+    document.activeElement instanceof HTMLElement ? document.activeElement : null;
+  state.lightboxMessageId = messageId;
+  closeReactionPicker();
+  dom.lightboxImage.src = entry.url;
+  dom.lightboxImage.alt = message.text ? `Photo: ${message.text}` : "Shared photo";
+  const sender =
+    message.senderKey === state.me?.key
+      ? "you"
+      : message.senderName || state.other?.name || "your contact";
+  dom.lightboxCaption.textContent = message.text || `Sent by ${sender}`;
+  const extension =
+    media.mime === "image/png" ? "png" : media.mime === "image/webp" ? "webp" : "jpg";
+  dom.lightboxDownload.href = entry.url;
+  dom.lightboxDownload.download = `reaper-chat-photo-${lightboxStamp(message.createdAt)}.${extension}`;
+  dom.lightbox.hidden = false;
+  requestAnimationFrame(() => dom.lightboxClose?.focus({ preventScroll: true }));
+}
+
+function closeLightbox({ restoreFocus = true } = {}) {
+  if (!dom.lightbox || dom.lightbox.hidden) return;
+  dom.lightbox.hidden = true;
+  dom.lightboxImage.removeAttribute("src");
+  dom.lightboxImage.alt = "";
+  dom.lightboxCaption.textContent = "";
+  dom.lightboxDownload.removeAttribute("href");
+  dom.lightboxDownload.removeAttribute("download");
+  const target = state.lightboxReturnFocus;
+  const messageId = state.lightboxMessageId;
+  state.lightboxReturnFocus = null;
+  state.lightboxMessageId = null;
+  if (restoreFocus) {
+    const resolved = target?.isConnected
+      ? target
+      : messageId
+        ? findRowElement(messageId)?.querySelector(".media-image-button")
+        : null;
+    if (resolved) {
+      requestAnimationFrame(() => resolved.focus({ preventScroll: true }));
+    }
+  }
+}
+
+function handleModalTab(event, container) {
+  if (event.key !== "Tab") return;
+  const focusable = Array.from(
+    container.querySelectorAll(
+      'a[href], button:not([disabled]), input:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])',
+    ),
+  ).filter((element) => !element.hidden && element.getClientRects().length > 0);
+  if (focusable.length === 0) {
+    event.preventDefault();
+    return;
+  }
+  const first = focusable[0];
+  const last = focusable[focusable.length - 1];
+  const active = document.activeElement;
+  if (event.shiftKey) {
+    if (active === first || !container.contains(active)) {
+      event.preventDefault();
+      last.focus();
+    }
+  } else if (active === last || !container.contains(active)) {
+    event.preventDefault();
+    first.focus();
+  }
+}
+
+// ---------------------------------------------------------------------------
 // Event binding
 // ---------------------------------------------------------------------------
 
@@ -1836,6 +3309,37 @@ function bindEvents() {
     void lockChat();
   });
 
+  dom.appButton.addEventListener("click", openAppPanel);
+  dom.appPanelClose.addEventListener("click", () => closeAppPanel());
+  dom.sheetBackdrops.forEach((backdrop) => {
+    backdrop.addEventListener("click", () => closeAppPanel());
+  });
+  dom.installButton.addEventListener("click", () => {
+    void handleInstallClick();
+  });
+  dom.notificationToggle.addEventListener("click", () => {
+    void handleNotificationToggle();
+  });
+  dom.testNotificationButton.addEventListener("click", () => {
+    void handleTestNotification();
+  });
+  dom.lightboxClose.addEventListener("click", () => closeLightbox());
+  dom.lightboxBackdrops.forEach((backdrop) => {
+    backdrop.addEventListener("click", () => closeLightbox());
+  });
+
+  dom.imageButton.addEventListener("click", handleImageButtonClick);
+  dom.voiceButton.addEventListener("click", handleVoiceButtonClick);
+  dom.imageInput.addEventListener("change", (event) => {
+    void handleImageSelection(event);
+  });
+  dom.attachmentRemove.addEventListener("click", () => {
+    clearAttachment();
+    if (finePointerQuery.matches) dom.composerInput.focus({ preventScroll: true });
+  });
+  dom.cancelRecording.addEventListener("click", cancelVoiceRecording);
+  dom.finishRecording.addEventListener("click", finishVoiceRecording);
+
   dom.composerForm.addEventListener("submit", (event) => {
     event.preventDefault();
     sendMessageFromComposer();
@@ -1859,6 +3363,10 @@ function bindEvents() {
       chooseReaction(messageId, actionElement.dataset.emoji ?? "");
     } else if (actionElement.dataset.action === "retry") {
       retryFailedMessage(messageId);
+    } else if (actionElement.dataset.action === "media-image") {
+      openLightbox(messageId);
+    } else if (actionElement.dataset.action === "media-retry") {
+      retryMediaLoad(messageId);
     }
   });
 
@@ -1892,6 +3400,21 @@ function bindEvents() {
 
   document.addEventListener("keydown", (event) => {
     handlePickerKeydown(event);
+    if (event.defaultPrevented) return;
+    if (event.key === "Escape") {
+      if (dom.lightbox && !dom.lightbox.hidden) {
+        event.preventDefault();
+        closeLightbox();
+        return;
+      }
+      if (dom.appPanel && !dom.appPanel.hidden) {
+        event.preventDefault();
+        closeAppPanel();
+        return;
+      }
+    }
+    if (dom.lightbox && !dom.lightbox.hidden) handleModalTab(event, dom.lightbox);
+    else if (dom.appPanel && !dom.appPanel.hidden) handleModalTab(event, dom.appPanel);
     if (
       state.me &&
       event.key.toLowerCase() === "l" &&
@@ -1916,6 +3439,8 @@ function bindEvents() {
   });
   window.addEventListener("online", handleOnline);
   window.addEventListener("offline", handleOffline);
+  window.addEventListener("beforeinstallprompt", handleBeforeInstallPrompt);
+  window.addEventListener("appinstalled", handleAppInstalled);
   window.addEventListener("focus", () => {
     if (state.me && !document.hidden) {
       state.unreadWhileHidden = 0;
@@ -1933,6 +3458,13 @@ function bindEvents() {
     if (event.key === THEME_KEY) {
       state.themeMode = storedThemeMode();
       updateThemeUI();
+    } else if (event.key === NOTIFICATIONS_KEY) {
+      state.notificationsWanted = storedNotificationsWanted();
+      updateNotificationUI();
+      updateAppButtonDot();
+    } else if (event.key === APP_PANEL_SEEN_KEY) {
+      state.appPanelSeen = storedPanelSeen();
+      updateAppButtonDot();
     }
   });
 }
@@ -1974,8 +3506,11 @@ async function boot() {
   cacheDom();
   fillIconSlots();
   state.themeMode = storedThemeMode();
+  state.notificationsWanted = storedNotificationsWanted();
+  state.appPanelSeen = storedPanelSeen();
   updateThemeUI();
   updateComposerKeyboardHints();
+  updateAppPanel();
   bindEvents();
   syncViewportHeight();
 

@@ -5,6 +5,7 @@ import {
   formatSeparator,
   formatLastSeen,
   formatTime,
+  formatDuration,
   isSameDay,
 } from "../js/format.js";
 
@@ -60,4 +61,12 @@ test("calendar helpers handle day boundaries and time formatting", () => {
   assert.equal(isSameDay(new Date(2026, 11, 28, 0, 0), new Date(2026, 11, 28, 23, 59)), true);
   assert.equal(isSameDay(new Date(2026, 11, 28, 23, 59), new Date(2026, 11, 29, 0, 0)), false);
   assert.equal(formatTime(new Date(2026, 0, 1, 0, 5)), "12:05 AM");
+});
+
+test("voice-note durations format as m:ss", () => {
+  assert.equal(formatDuration(0), "0:00");
+  assert.equal(formatDuration(1000), "0:01");
+  assert.equal(formatDuration(59_400), "0:59");
+  assert.equal(formatDuration(60_000), "1:00");
+  assert.equal(formatDuration(119_600), "2:00");
 });

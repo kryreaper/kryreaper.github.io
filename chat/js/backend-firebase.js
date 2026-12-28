@@ -6,7 +6,7 @@
  */
 import {
   initializeApp,
-  getAuth,
+  initializeAuth,
   signInWithEmailAndPassword,
   signOut as firebaseSignOut,
   setPersistence,
@@ -31,6 +31,12 @@ import { toDate } from "./format.js";
 import { PROFILES, profileForEmail } from "./profiles.js";
 
 const REACTION_EMOJIS = new Set(["❤️", "😂", "👍", "👎", "😮", "😢"]);
+const MEDIA_CHUNK_BYTES = 512 * 1024;
+const MAX_MEDIA_CHUNKS = 12;
+const MAX_MEDIA_BYTES = MEDIA_CHUNK_BYTES * MAX_MEDIA_CHUNKS; // 6 MiB raw
+const MEDIA_ID_PATTERN = /^[A-Za-z0-9-]{8,128}$/;
+const IMAGE_MIMES = new Set(["image/jpeg", "image/png", "image/webp"]);
+const VOICE_MIMES = new Set(["audio/webm", "audio/mp4", "audio/ogg", "audio/mpeg"]);
 // A short HTTPS safety poll runs alongside Firestore's forced long-polling stream.
 // It is incremental (only messages at/after the newest cached timestamp), so a
 // healthy conversation costs a handful of reads per tick rather than the whole
@@ -54,6 +60,100 @@ function makeError(code, message) {
   return error;
 }
 
+function bytesToBase64(bytes) {
+  let binary = "";
+  const step = 0x8000;
+  for (let offset = 0; offset < bytes.length; offset += step) {
+    binary += String.fromCharCode.apply(
+      null,
+      bytes.subarray(offset, offset + step),
+    );
+  }
+  return btoa(binary);
+}
+
+function base64ToBytes(value) {
+  const binary = atob(value);
+  const bytes = new Uint8Array(binary.length);
+  for (let index = 0; index < binary.length; index += 1) {
+    bytes[index] = binary.charCodeAt(index);
+  }
+  return bytes;
+}
+
+function normalizeMedia(media) {
+  if (!media || typeof media !== "object") return null;
+  const kind = media.kind === "image" || media.kind === "voice" ? media.kind : null;
+  const id = typeof media.id === "string" ? media.id : "";
+  if (!kind || !MEDIA_ID_PATTERN.test(id)) return null;
+  return {
+    id,
+    kind,
+    mime: typeof media.mime === "string" ? media.mime : "",
+    size: Math.max(0, Math.floor(Number(media.size) || 0)),
+    chunkCount: Math.max(0, Math.floor(Number(media.chunkCount) || 0)),
+    width: Math.max(0, Math.floor(Number(media.width) || 0)),
+    height: Math.max(0, Math.floor(Number(media.height) || 0)),
+    durationMs: Math.max(0, Math.floor(Number(media.durationMs) || 0)),
+  };
+}
+
+function validateOutgoingMedia(media) {
+  if (!media || typeof media !== "object") {
+    throw makeError("invalid-argument", "Invalid attachment.");
+  }
+  const id = media.id;
+  if (typeof id !== "string" || !MEDIA_ID_PATTERN.test(id)) {
+    throw makeError("invalid-argument", "Invalid attachment id.");
+  }
+  if (media.kind !== "image" && media.kind !== "voice") {
+    throw makeError("invalid-argument", "Unsupported attachment type.");
+  }
+  if (typeof media.mime !== "string") {
+    throw makeError("invalid-argument", "Invalid attachment type.");
+  }
+  const blob = media.blob;
+  if (!blob || typeof blob.arrayBuffer !== "function" || blob.size < 1) {
+    throw makeError("invalid-argument", "The attachment is empty.");
+  }
+  if (blob.size > MAX_MEDIA_BYTES) {
+    throw makeError(
+      "invalid-argument",
+      "Attachments can be at most 6 MB. Try a smaller photo or a shorter voice note.",
+    );
+  }
+  const chunkCount = Math.ceil(blob.size / MEDIA_CHUNK_BYTES);
+  if (chunkCount < 1 || chunkCount > MAX_MEDIA_CHUNKS) {
+    throw makeError("invalid-argument", "Attachment is too large.");
+  }
+  const width = Math.max(0, Math.floor(Number(media.width) || 0));
+  const height = Math.max(0, Math.floor(Number(media.height) || 0));
+  const durationMs = Math.max(0, Math.floor(Number(media.durationMs) || 0));
+  if (media.kind === "image") {
+    if (!IMAGE_MIMES.has(media.mime) || width < 1 || width > 6000 || height < 1 || height > 6000) {
+      throw makeError("invalid-argument", "Unsupported image attachment.");
+    }
+  } else if (
+    !VOICE_MIMES.has(media.mime) ||
+    width !== 0 ||
+    height !== 0 ||
+    durationMs < 1 ||
+    durationMs > 120000
+  ) {
+    throw makeError("invalid-argument", "Voice notes can be at most 2 minutes long.");
+  }
+  return {
+    id,
+    kind: media.kind,
+    mime: media.mime,
+    size: blob.size,
+    chunkCount,
+    width: media.kind === "image" ? width : 0,
+    height: media.kind === "image" ? height : 0,
+    durationMs: media.kind === "voice" ? durationMs : 0,
+  };
+}
+
 function normalizeMessage(snapshot) {
   const data = snapshot.data() ?? {};
   const createdAt = toDate(data.createdAt);
@@ -74,6 +174,7 @@ function normalizeMessage(snapshot) {
     // Messages from older deployments may not have it; fall back to createdAt.
     updatedAt: toDate(data.updatedAt) ?? createdAt,
     reactions,
+    media: normalizeMedia(data.media),
   };
 }
 
@@ -108,7 +209,11 @@ export function createFirebaseBackend(firebaseConfig, chatSettings, options = {}
   const conversationId = chatSettings.conversationId;
 
   const app = initializeApp(firebaseConfig, "reaper-chat");
-  const auth = getAuth(app);
+  // Email/password only: initializeAuth without a popup/redirect resolver avoids
+  // Firebase loading its unused mobile OAuth iframe helper from apis.google.com.
+  const auth = initializeAuth(app, {
+    persistence: [browserLocalPersistence, browserSessionPersistence],
+  });
   // FORCED HTTPS long polling. Do not auto-detect or attempt WebChannel streaming:
   // some workplace proxies silently drop/buffer long-lived streams or WebSockets.
   // This option makes the Firestore SDK use its XMLHttpRequest/fetch long-poll
@@ -130,6 +235,7 @@ export function createFirebaseBackend(firebaseConfig, chatSettings, options = {}
   const messagesPath = ["conversations", conversationId, "messages"];
   const presencePath = ["conversations", conversationId, "presence"];
   const receiptsPath = ["conversations", conversationId, "receipts"];
+  const mediaPath = ["conversations", conversationId, "media"];
   const messagesCollection = collection(db, ...messagesPath);
   const messagesQuery = query(messagesCollection, orderBy("createdAt", "asc"));
 
@@ -612,25 +718,106 @@ export function createFirebaseBackend(firebaseConfig, chatSettings, options = {}
     });
   }
 
-  async function sendMessage({ id, text }) {
-    if (!profile) throw makeError("unauthenticated", "Not signed in.");
+  function reportProgress(callback, done, total) {
+    if (typeof callback !== "function") return;
+    try {
+      callback(done, total);
+    } catch (_error) {
+      /* A UI progress callback must never break an upload. */
+    }
+  }
+
+  async function uploadMedia(media, onProgress) {
+    const sender = profile;
+    if (!sender) throw makeError("unauthenticated", "Not signed in.");
+    const metadata = validateOutgoingMedia(media);
+    const bytes = new Uint8Array(await media.blob.arrayBuffer());
+    const chunkCount = Math.ceil(bytes.length / MEDIA_CHUNK_BYTES);
+    if (chunkCount !== metadata.chunkCount) {
+      throw makeError("invalid-argument", "Attachment chunk count changed during upload.");
+    }
+    reportProgress(onProgress, 0, chunkCount);
+    for (let index = 0; index < chunkCount; index += 1) {
+      const start = index * MEDIA_CHUNK_BYTES;
+      const part = bytes.subarray(start, Math.min(start + MEDIA_CHUNK_BYTES, bytes.length));
+      await setDoc(
+        doc(db, ...mediaPath, metadata.id, "chunks", String(index)),
+        {
+          senderKey: sender.key,
+          index,
+          data: bytesToBase64(part),
+        },
+      );
+      reportProgress(onProgress, index + 1, chunkCount);
+    }
+    return metadata;
+  }
+
+  async function sendMessage({ id, text, media = null, onProgress = null }) {
+    const sender = profile;
+    if (!sender) throw makeError("unauthenticated", "Not signed in.");
     if (typeof id !== "string" || id.length < 8 || id.length > 128) {
       throw makeError("invalid-argument", "Invalid message id.");
     }
     const cleanText = String(text ?? "");
-    if (cleanText.length < 1 || cleanText.length > 4000) {
-      throw makeError("invalid-argument", "Message must be between 1 and 4000 characters.");
+    if (cleanText.length > 4000) {
+      throw makeError("invalid-argument", "Message captions can be at most 4000 characters.");
+    }
+    if (!media && cleanText.length < 1) {
+      throw makeError("invalid-argument", "A message needs text or an attachment.");
     }
 
-    await setDoc(doc(db, ...messagesPath, id), {
-      senderKey: profile.key,
-      senderName: profile.name,
+    // Chunks are uploaded first (write-once by the sender), then the message
+    // document points at them. If the message write fails, the safety poll never
+    // shows an attachment that is still uploading; a retry simply uses a fresh
+    // media id and leaves any partial chunks unreferenced.
+    const storedMedia = media ? await uploadMedia(media, onProgress) : null;
+    const payload = {
+      senderKey: sender.key,
+      senderName: sender.name,
       text: cleanText,
       createdAt: serverTimestamp(),
       updatedAt: serverTimestamp(),
       reactions: {},
-    });
+    };
+    if (storedMedia) payload.media = storedMedia;
+    await setDoc(doc(db, ...messagesPath, id), payload);
     return id;
+  }
+
+  async function loadMedia(media) {
+    if (!profile) throw makeError("unauthenticated", "Not signed in.");
+    const metadata = normalizeMedia(media);
+    if (!metadata || metadata.chunkCount < 1 || metadata.chunkCount > MAX_MEDIA_CHUNKS) {
+      throw makeError("invalid-argument", "Invalid attachment metadata.");
+    }
+    const snapshot = await getDocs(
+      query(
+        collection(db, ...mediaPath, metadata.id, "chunks"),
+        orderBy("index", "asc"),
+      ),
+    );
+    if (snapshot.docs.length !== metadata.chunkCount) {
+      throw makeError("media/incomplete", "This attachment is incomplete.");
+    }
+    const parts = snapshot.docs.map((chunkSnapshot) => {
+      const value = chunkSnapshot.data()?.data;
+      if (typeof value !== "string") {
+        throw makeError("media/incomplete", "This attachment is damaged.");
+      }
+      return base64ToBytes(value);
+    });
+    const totalBytes = parts.reduce((sum, part) => sum + part.length, 0);
+    if (totalBytes !== metadata.size) {
+      throw makeError("media/incomplete", "This attachment is incomplete.");
+    }
+    const combined = new Uint8Array(totalBytes);
+    let offset = 0;
+    for (const part of parts) {
+      combined.set(part, offset);
+      offset += part.length;
+    }
+    return new Blob([combined], { type: metadata.mime });
   }
 
   async function setReaction(messageId, emoji) {
@@ -660,6 +847,7 @@ export function createFirebaseBackend(firebaseConfig, chatSettings, options = {}
     updatePresence,
     markRead,
     sendMessage,
+    loadMedia,
     setReaction,
     disconnect() {
       authEpoch += 1;

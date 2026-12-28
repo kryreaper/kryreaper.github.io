@@ -15,6 +15,10 @@ import { PROFILES, PROFILE_LIST } from "./profiles.js";
 
 const DATA_KEY = "reaperchat.preview.data.v1";
 const SESSION_KEY = "reaperchat.preview.session.v1";
+const MEDIA_DB = "reaperchat-preview-media-v1";
+const MEDIA_STORE = "blobs";
+const PREVIEW_CHUNK_BYTES = 512 * 1024;
+const PREVIEW_MAX_MEDIA_BYTES = PREVIEW_CHUNK_BYTES * 12;
 const HASH_SALT = "reaperchat-preview:v1:";
 // SHA-256(HASH_SALT + the shared preview password). The literal password is not shipped.
 const PASSWORD_HASH =
@@ -67,6 +71,63 @@ function safeParse(value) {
   }
 }
 
+function sanitizeMedia(media) {
+  if (!media || typeof media !== "object") return null;
+  if (media.kind !== "image" && media.kind !== "voice") return null;
+  if (typeof media.id !== "string" || media.id.length < 8) return null;
+  return {
+    id: media.id,
+    kind: media.kind,
+    mime: typeof media.mime === "string" ? media.mime : "",
+    size: Math.max(0, Number(media.size) || 0),
+    chunkCount: Math.max(1, Number(media.chunkCount) || 1),
+    width: Math.max(0, Number(media.width) || 0),
+    height: Math.max(0, Number(media.height) || 0),
+    durationMs: Math.max(0, Number(media.durationMs) || 0),
+  };
+}
+
+function openMediaDb() {
+  return new Promise((resolve, reject) => {
+    if (!globalThis.indexedDB) {
+      reject(makeError("preview/unsupported", "IndexedDB is unavailable."));
+      return;
+    }
+    const request = indexedDB.open(MEDIA_DB, 1);
+    request.onupgradeneeded = () => {
+      if (!request.result.objectStoreNames.contains(MEDIA_STORE)) {
+        request.result.createObjectStore(MEDIA_STORE);
+      }
+    };
+    request.onsuccess = () => resolve(request.result);
+    request.onerror = () => reject(request.error);
+  });
+}
+
+async function putMediaBlob(id, blob) {
+  const database = await openMediaDb();
+  await new Promise((resolve, reject) => {
+    const transaction = database.transaction(MEDIA_STORE, "readwrite");
+    transaction.objectStore(MEDIA_STORE).put(blob, id);
+    transaction.oncomplete = () => resolve();
+    transaction.onerror = () => reject(transaction.error);
+    transaction.onabort = () => reject(transaction.error);
+  });
+  database.close();
+}
+
+async function getMediaBlob(id) {
+  const database = await openMediaDb();
+  const blob = await new Promise((resolve, reject) => {
+    const transaction = database.transaction(MEDIA_STORE, "readonly");
+    const request = transaction.objectStore(MEDIA_STORE).get(id);
+    request.onsuccess = () => resolve(request.result ?? null);
+    request.onerror = () => reject(request.error);
+  });
+  database.close();
+  return blob;
+}
+
 function normalizeState(raw) {
   const base = emptyState();
   if (!raw || typeof raw !== "object") return base;
@@ -88,6 +149,7 @@ function normalizeState(raw) {
         text: message.text,
         createdAtMs: message.createdAtMs,
         reactions: sanitizeReactions(message.reactions),
+        media: sanitizeMedia(message.media),
       };
     }
   }
@@ -135,6 +197,7 @@ function normalizeMessage(record) {
     text: record.text,
     createdAt: new Date(record.createdAtMs),
     reactions: { ...record.reactions },
+    media: record.media ? { ...record.media } : null,
   };
 }
 
@@ -433,14 +496,17 @@ export function createPreviewBackend() {
     });
   }
 
-  async function sendMessage({ id, text }) {
+  async function sendMessage({ id, text, media = null, onProgress = null }) {
     if (!profile) throw makeError("unauthenticated", "Not signed in.");
     if (typeof id !== "string" || id.length < 8 || id.length > 128) {
       throw makeError("invalid-argument", "Invalid message id.");
     }
     const cleanText = String(text ?? "");
-    if (cleanText.length < 1 || cleanText.length > 4000) {
-      throw makeError("invalid-argument", "Message must be between 1 and 4000 characters.");
+    if (cleanText.length > 4000) {
+      throw makeError("invalid-argument", "Message captions can be at most 4000 characters.");
+    }
+    if (!media && cleanText.length < 1) {
+      throw makeError("invalid-argument", "A message needs text or an attachment.");
     }
 
     // Keep the sender identity captured at call time; wait outside the lock so
@@ -449,6 +515,39 @@ export function createPreviewBackend() {
     await wait(90);
     if (!profile || profile.key !== sender.key) {
       throw makeError("unauthenticated", "Not signed in.");
+    }
+
+    let storedMedia = null;
+    if (media) {
+      if (
+        (media.kind !== "image" && media.kind !== "voice") ||
+        typeof media.id !== "string" ||
+        media.id.length < 8 ||
+        !media.blob ||
+        typeof media.blob.arrayBuffer !== "function" ||
+        media.blob.size < 1
+      ) {
+        throw makeError("invalid-argument", "Invalid attachment.");
+      }
+      if (media.blob.size > PREVIEW_MAX_MEDIA_BYTES) {
+        throw makeError("invalid-argument", "Attachments can be at most 6 MB.");
+      }
+      await putMediaBlob(media.id, media.blob);
+      storedMedia = {
+        id: media.id,
+        kind: media.kind,
+        mime: String(media.mime ?? ""),
+        size: media.blob.size,
+        chunkCount: Math.max(1, Math.ceil(media.blob.size / PREVIEW_CHUNK_BYTES)),
+        width: media.kind === "image" ? Math.max(0, Number(media.width) || 0) : 0,
+        height: media.kind === "image" ? Math.max(0, Number(media.height) || 0) : 0,
+        durationMs: media.kind === "voice" ? Math.max(0, Number(media.durationMs) || 0) : 0,
+      };
+      try {
+        onProgress?.(1, 1);
+      } catch (_error) {
+        /* Progress UI must never break a send. */
+      }
     }
 
     return withStateLock(() => {
@@ -464,10 +563,20 @@ export function createPreviewBackend() {
         text: cleanText,
         createdAtMs: Date.now(),
         reactions: {},
+        media: storedMedia,
       };
       writeState(state, "messages");
       return id;
     });
+  }
+
+  async function loadMedia(media) {
+    if (!profile) throw makeError("unauthenticated", "Not signed in.");
+    const id = typeof media?.id === "string" ? media.id : "";
+    if (!id) throw makeError("invalid-argument", "Invalid attachment.");
+    const blob = await getMediaBlob(id);
+    if (!blob) throw makeError("media/incomplete", "Attachment not found.");
+    return blob;
   }
 
   async function setReaction(messageId, emoji) {
@@ -509,6 +618,7 @@ export function createPreviewBackend() {
     updatePresence,
     markRead,
     sendMessage,
+    loadMedia,
     setReaction,
     disconnect,
   };

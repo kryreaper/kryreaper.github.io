@@ -4,7 +4,7 @@
     <meta charset="utf-8" />
     <meta
       http-equiv="Content-Security-Policy"
-      content="default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; font-src 'self'; connect-src 'self' https://firestore.googleapis.com https://identitytoolkit.googleapis.com https://securetoken.googleapis.com https://www.googleapis.com; frame-src 'none'; object-src 'none'; base-uri 'self'; form-action 'self'; manifest-src 'self'; worker-src 'self'"
+      content="default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data: blob:; media-src 'self' blob:; font-src 'self'; connect-src 'self' https://firestore.googleapis.com https://identitytoolkit.googleapis.com https://securetoken.googleapis.com https://www.googleapis.com; frame-src 'none'; object-src 'none'; base-uri 'self'; form-action 'self'; manifest-src 'self'; worker-src 'self'"
     />
     <meta name="referrer" content="strict-origin-when-cross-origin" />
     <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content" />
@@ -193,6 +193,10 @@
 
             <div class="header-actions">
               <span id="previewBadge" class="preview-badge" title="Local preview — Firebase is not connected" hidden>Preview</span>
+              <button id="appButton" class="icon-button app-button" type="button" aria-label="Install app and notifications" title="App &amp; notifications">
+                <span data-icon="bell"></span>
+                <span id="appButtonDot" class="app-button-dot" aria-hidden="true" hidden></span>
+              </button>
               <button class="icon-button" type="button" data-theme-toggle>
                 <span data-icon="system"></span>
               </button>
@@ -239,7 +243,38 @@
           </div>
 
           <footer class="composer-area">
+            <div id="attachmentPreview" class="attachment-preview" hidden>
+              <div class="attachment-thumb">
+                <img id="attachmentThumb" alt="" />
+                <span id="attachmentTypeIcon" class="attachment-type-icon" hidden><span data-icon="mic"></span></span>
+              </div>
+              <div class="attachment-copy">
+                <strong id="attachmentTitle">Photo</strong>
+                <span id="attachmentDetail"></span>
+              </div>
+              <button id="attachmentRemove" class="icon-button attachment-remove" type="button" aria-label="Remove attachment" title="Remove attachment">
+                <span data-icon="x"></span>
+              </button>
+            </div>
+
+            <div id="recordingBar" class="attachment-preview recording-bar" hidden>
+              <span class="recording-dot" aria-hidden="true"></span>
+              <div class="attachment-copy">
+                <strong>Recording voice note</strong>
+                <span id="recordingTime">0:00</span>
+              </div>
+              <button id="cancelRecording" class="recording-button" type="button">Cancel</button>
+              <button id="finishRecording" class="recording-button primary" type="button">Stop</button>
+            </div>
+
             <form id="composerForm" class="composer">
+              <button id="imageButton" class="composer-tool" type="button" aria-label="Attach photo" title="Attach photo">
+                <span data-icon="image"></span>
+              </button>
+              <button id="voiceButton" class="composer-tool" type="button" aria-label="Record voice note" title="Record voice note">
+                <span data-icon="mic"></span>
+              </button>
+              <input id="imageInput" type="file" accept="image/*" hidden />
               <div class="composer-field">
                 <label class="sr-only" for="composerInput">Message</label>
                 <textarea
@@ -264,6 +299,65 @@
         </div>
       </section>
     </main>
+
+    <!-- Install + notifications panel ------------------------------------------>
+    <div id="appPanel" class="sheet" role="dialog" aria-modal="true" aria-labelledby="appPanelTitle" hidden>
+      <div class="sheet-backdrop" data-sheet-close></div>
+      <section class="sheet-card">
+        <div class="sheet-handle" aria-hidden="true"></div>
+        <div class="sheet-header">
+          <div>
+            <p class="eyebrow">REAPER CHAT</p>
+            <h2 id="appPanelTitle">Keep it with you</h2>
+          </div>
+          <button id="appPanelClose" class="icon-button" type="button" aria-label="Close app and notification settings">
+            <span data-icon="x"></span>
+          </button>
+        </div>
+
+        <div class="sheet-item">
+          <div class="sheet-item-icon" aria-hidden="true"><span data-icon="download"></span></div>
+          <div class="sheet-item-copy">
+            <h3>Install the app</h3>
+            <p id="installStatus">Checking whether this device can install Reaper Chat…</p>
+          </div>
+          <button id="installButton" class="sheet-button" type="button" hidden>Install app</button>
+        </div>
+
+        <div class="sheet-item">
+          <div class="sheet-item-icon" aria-hidden="true"><span data-icon="bell"></span></div>
+          <div class="sheet-item-copy">
+            <h3>Notifications</h3>
+            <p id="notificationStatus">Checking notification support on this device…</p>
+          </div>
+          <div class="sheet-actions">
+            <button id="notificationToggle" class="sheet-button" type="button" hidden>Enable notifications</button>
+            <button id="testNotificationButton" class="sheet-button subtle" type="button" hidden>Send test</button>
+          </div>
+        </div>
+
+        <p id="notificationNote" class="sheet-note"></p>
+      </section>
+    </div>
+
+    <!-- Photo lightbox --------------------------------------------------------->
+    <div id="lightbox" class="lightbox" role="dialog" aria-modal="true" aria-label="Photo viewer" hidden>
+      <div class="lightbox-backdrop" data-lightbox-close></div>
+      <figure class="lightbox-panel">
+        <img id="lightboxImage" class="lightbox-image" alt="" />
+        <figcaption class="lightbox-bar">
+          <span id="lightboxCaption" class="lightbox-caption"></span>
+          <span class="lightbox-actions">
+            <a id="lightboxDownload" class="lightbox-button" href="#" download>
+              <span data-icon="download"></span><span>Save</span>
+            </a>
+            <button id="lightboxClose" class="lightbox-button" type="button">
+              <span data-icon="x"></span><span>Close</span>
+            </button>
+          </span>
+        </figcaption>
+      </figure>
+    </div>
 
     <!-- Floating, keyboard-accessible reaction picker ------------------------->
     <div id="reactionPicker" class="reaction-picker" role="dialog" aria-label="Choose a reaction" hidden></div>

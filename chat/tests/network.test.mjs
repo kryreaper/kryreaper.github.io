@@ -39,6 +39,10 @@ test("the Content-Security-Policy contains no firebaseio.com or WebSocket scheme
   assert.doesNotMatch(csp, /\bwss:\/\//i);
   assert.doesNotMatch(csp, /\bws:\/\//i);
   assert.doesNotMatch(csp, /\*\.googleapis\.com/);
+  // Photos and voice notes are turned into in-memory blob: URLs after loading
+  // from Firestore; both element types must be allowed to read those blobs.
+  assert.match(csp, /img-src 'self' data: blob:/);
+  assert.match(csp, /media-src 'self' blob:/);
   for (const host of [
     "https://firestore.googleapis.com",
     "https://identitytoolkit.googleapis.com",

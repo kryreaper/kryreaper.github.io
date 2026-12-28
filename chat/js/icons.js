@@ -17,6 +17,14 @@ const PATHS = {
   smile: '<circle cx="12" cy="12" r="8.7"/><path d="M8.3 14.1c.9 1.5 2.1 2.2 3.7 2.2s2.8-.7 3.7-2.2"/><path d="M8.8 9.6h.01M15.2 9.6h.01" stroke-width="2.6"/>',
   "chevron-down": '<path d="m6.5 9.3 5.5 5.4 5.5-5.4"/>',
   "message-empty": '<path d="M4.2 7.6A3.8 3.8 0 0 1 8 3.8h6.8a3.8 3.8 0 0 1 3.8 3.8v4.2a3.8 3.8 0 0 1-3.8 3.8h-4.6L6 19.2v-4.2a3.8 3.8 0 0 1-1.8-3.2V7.6Z"/><path d="M8.3 8.1h6.2M8.3 11.1h4.2"/>',
+  image: '<rect x="3.3" y="4.4" width="17.4" height="15.2" rx="3.1"/><circle cx="8.5" cy="9.4" r="1.4"/><path d="m4.2 16.6 4.5-4.2 3.1 2.8 2.7-2.2 5.2 4.4"/>',
+  mic: '<rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5.5 11.4a6.5 6.5 0 0 0 13 0"/><path d="M12 17.9v3.1M8.5 21h7"/>',
+  stop: '<rect x="6.2" y="6.2" width="11.6" height="11.6" rx="2.4" fill="currentColor" stroke="none"/>',
+  play: '<path d="M8 5.3v13.4L19.2 12 8 5.3Z" fill="currentColor" stroke="none"/>',
+  pause: '<rect x="6.6" y="5" width="3.8" height="14" rx="1.2" fill="currentColor" stroke="none"/><rect x="13.6" y="5" width="3.8" height="14" rx="1.2" fill="currentColor" stroke="none"/>',
+  bell: '<path d="M18 9.3a6 6 0 0 0-12 0c0 6.7-2.7 6.7-2.7 8.1h17.4c0-1.4-2.7-1.4-2.7-8.1Z"/><path d="M9.8 20.3a2.4 2.4 0 0 0 4.4 0"/>',
+  download: '<path d="M12 3.5v11.2"/><path d="m7.4 10.3 4.6 4.6 4.6-4.6"/><path d="M4.5 20.3h15"/>',
+  x: '<path d="M6 6l12 12M18 6 6 18"/>',
 };
 
 export function icon(name) {

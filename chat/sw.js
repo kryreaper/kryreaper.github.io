@@ -4,7 +4,7 @@
  *
  * Bump CACHE_VERSION whenever the static shell changes so old copies are removed.
  */
-const CACHE_VERSION = "reaperchat-shell-v1.2.0";
+const CACHE_VERSION = "reaperchat-shell-v1.3.0";
 const APP_SHELL = [
   "./",
   "./index.html",
@@ -122,5 +122,38 @@ self.addEventListener("fetch", (event) => {
         const cache = await caches.open(CACHE_VERSION);
         return (await cache.match(request, { ignoreSearch: true })) ?? Response.error();
       }),
+  );
+});
+
+// Focus an already-open Reaper Chat window (inside this app's scope) when a
+// notification is tapped, or open a new one if the app isn't running.
+self.addEventListener("notificationclick", (event) => {
+  event.notification.close();
+  const scope = self.registration.scope;
+  let targetUrl;
+  try {
+    targetUrl = new URL(event.notification.data?.url || "./", scope).href;
+  } catch (_error) {
+    targetUrl = scope;
+  }
+  event.waitUntil(
+    (async () => {
+      const windows = await self.clients.matchAll({
+        type: "window",
+        includeUncontrolled: true,
+      });
+      const existing = windows.find((client) => {
+        try {
+          return new URL(client.url).origin === new URL(scope).origin && client.url.startsWith(scope);
+        } catch (_error) {
+          return false;
+        }
+      });
+      if (existing) {
+        const focused = await existing.focus().catch(() => null);
+        if (focused) return;
+      }
+      await self.clients.openWindow(targetUrl);
+    })(),
   );
 });

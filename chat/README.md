@@ -18,6 +18,8 @@ the long-lived stream. See [Network compatibility](#network-compatibility-and-re
 > Email/Password provider, both chat users and the `kryreaper.github.io` authorized
 > domain have been created. The site is published from `main` in
 > `kryreaper/kryreaper.github.io` at <https://kryreaper.github.io/chat/>.
+> The current release adds Firestore-stored photos and voice notes, the
+> install/notification panel, and the matching deployed Firestore rules.
 > **You do not need to repeat Section 2 to use it** — that section remains as the
 > exact recreation/replacement guide.
 
@@ -33,6 +35,19 @@ the long-lived stream. See [Network compatibility](#network-compatibility-and-re
 
 ![Desktop conversation in dark mode](docs/desktop-dark.png)
 
+### Photos, voice notes, notifications and install
+
+| Desktop media conversation | iPhone media conversation |
+| --- | --- |
+| ![Desktop conversation with a photo, voice note and text messages](docs/media-desktop.png) | ![iPhone conversation with a photo and voice note](docs/media-mobile.png) |
+
+The media screenshots were captured during automated verification against the live
+`kryreaper-chat` project using a generated test image and an isolated test
+conversation. The current desktop and phone views also have a bell button that opens
+the **Keep it with you** install and notification panel:
+
+![Install and notifications panel on iPhone](docs/app-panel.png)
+
 ## What you get
 
 - Name + password login for **Keury** and **Róssely** only.
@@ -42,6 +57,18 @@ the long-lived stream. See [Network compatibility](#network-compatibility-and-re
     frontend source code.
 - Real-time messages, typing indicator, online / last-seen status, read receipts
   (“Sent”, “Delivered”, “Read”) and persistent full history.
+- **Photo uploads.** Attach a JPEG, PNG or WebP image (camera, gallery or file
+  picker); the app scales it to at most 1600 px on the long side, flattens it onto
+  white and compresses it to JPEG before sending. Add an optional caption. Tap a
+  received photo for a full-screen viewer with a **Save** button.
+- **Voice notes.** Record up to 2:00 (auto-stop), cancel or remove before sending,
+  and play/pause voice notes with a waveform-style progress display and duration.
+- **Install and notifications.** The header bell opens a panel with an Install app
+  button when the browser offers one (otherwise step-by-step guidance), plus
+  notification enable/disable and **Send test** controls. New messages alert you
+  while Reaper Chat is open or active in the background. See
+  [Media, notifications and limits](#media-notifications-and-limits) for the exact
+  behavior and the closed-app push limitation.
 - Works through the verified workplace network: `firestore.googleapis.com` and
   `identitytoolkit.googleapis.com` over HTTPS only; no WebSocket or
   `firebaseio.com` dependency. Messages still arrive within about 3 seconds even if
@@ -63,6 +90,67 @@ the long-lived stream. See [Network compatibility](#network-compatibility-and-re
   sessionStorage persistence for the Firebase session; the password itself is never
   saved by the app.
 
+## Media, notifications and limits
+
+### Photos and voice notes
+
+- Use the photo button to attach an image. The app decodes it, scales the long side
+  to at most 1600 px and re-encodes it as JPEG (white background for transparent
+  images), lowering quality and then dimensions until it is near 950 KB. Add an
+  optional caption and press Send. The processed file must be ≤ 6 MB.
+- Use the microphone button to record a voice note. **Cancel** discards the take;
+  **Stop** turns it into a preview with a Remove button. Recordings are automatically
+  stopped at 2:00 and must be at least about 0.4 s and ≤ 6 MB. The browser’s
+  supported format is used (WebM/Opus, MP4/AAC, Ogg/Opus; normalized to one of the
+  MIME types accepted by the rules).
+- Attachment bytes live **only in Cloud Firestore**, in 512 KiB raw chunks encoded
+  as base64 at `conversations/keury-rossely/media/{mediaId}/chunks/{index}`. No
+  Firebase Storage bucket, new hostname or third-party upload service is used.
+  Loading a photo/voice note reads the chunks, checks the count and total size, then
+  creates a local `blob:` URL for display/playback. Chunks are cached in memory for
+  the current session only.
+- Limits: 12 chunks (6 MB raw) per photo or voice note; photo dimensions up to
+  1600 × 1600 (or 1600 on the long side); voice notes up to 2:00. The processed
+  photo target is about 950 KB. Each chunk is one Firestore write; a media upload
+  performs one write per chunk plus one message write. Media bytes count toward the
+  Spark plan’s Firestore storage quota. Attachments are private to the two members
+  at the app/rules level but are **not** end-to-end encrypted.
+- While uploading, the pending receipt reads “Uploading photo… NN%” or “Uploading
+  voice note… NN%”, then “Sending…”. **Retry** on a failed media message uploads it
+  under a fresh media id. Chunks are write-once and cannot be deleted by chat
+  clients, so chunks from a partial failed attempt remain unreferenced (invisible in
+  the conversation) until removed with the Firebase console or Admin SDK.
+
+### Notifications and installing the app
+
+Tap the **bell** in the chat header to open **Keep it with you**:
+
+- **Install the app** shows an **Install app** button when the browser fires
+  `beforeinstallprompt` (Chrome/Edge). Otherwise it shows menu guidance; on
+  iPhone/iPad it explains Safari’s **Share → Add to Home Screen**. The installed app
+  opens standalone from its icon. On Android/desktop Chrome, look for the browser’s
+  Install app / Add to Home screen action if no button appears in the panel.
+- **Notifications** uses the browser Notification API together with the Reaper Chat
+  service worker. Enable once per device and use **Send test** to confirm; the same
+  panel can turn notifications off or back on. The service worker’s
+  `notificationclick` handler focuses an open Reaper Chat window (or opens one).
+- While the app is open or active in the background, an incoming message shows a
+  system notification: message text, “Photo”, “Voice note”, or “Photo/Voice note:
+  caption”. The sender’s own tab does not notify. Permission and the on/off
+  preference are per browser/device and are not synced to the other person.
+- **Important limitation — this is local notification, not true push.** Alerts are
+  generated by page code while Reaper Chat is still running; when a new message
+  arrives, the page asks the service worker to display it. If the browser or phone
+  fully closes or suspends the app, nothing wakes it up. Alerts while the app is
+  completely closed require a Web Push/FCM sender and server (for example a Cloud
+  Function with VAPID keys), which is **not implemented**. Background tabs and
+  installed apps can also have timers throttled by the OS, so background delivery is
+  best-effort.
+- **iPhone/iPad:** add the app to the Home Screen first and open it from the icon.
+  Web notifications on iOS/iPadOS require **16.4 or later**; they don’t work from a
+  regular Safari tab. After installing, open the bell panel → Notifications → Enable
+  notifications and allow the prompt.
+
 ## Files
 
 ```text
@@ -72,14 +160,14 @@ chat/
 ├── app.js                      UI controller, realtime state, rendering, events
 ├── firebase-config.js          ← PASTE YOUR FIREBASE WEB KEYS HERE
 ├── manifest.webmanifest        PWA metadata, relative to /chat/
-├── sw.js                       offline shell cache (never caches Firebase requests)
+├── sw.js                       offline shell cache + notification click handling
 ├── js/
 │   ├── profiles.js             allow-list (Keury / Róssely) + name normalization
-│   ├── format.js               dates, timestamps, last-seen labels
+│   ├── format.js               dates, timestamps, last-seen labels, voice durations
 │   ├── icons.js                inline SVG icon set
 │   ├── theme-init.js           applies saved theme before first paint
-│   ├── backend-firebase.js     Firebase Auth + Firestore (forced long-poll + 3s safety poll)
-│   └── backend-preview.js      localhost-only demo adapter (NOT production auth)
+│   ├── backend-firebase.js     Firebase Auth + Firestore (forced long-poll + 3s safety poll, Firestore media chunks)
+│   └── backend-preview.js      localhost-only demo adapter (NOT production auth; media blobs in IndexedDB)
 ├── vendor/
 │   ├── firebase.js             locally bundled Firebase 12.7.0 modules
 │   └── FIREBASE-LICENSE.txt    Apache License 2.0
@@ -117,7 +205,8 @@ About preview mode:
 
 - It is **only enabled on `localhost` / `127.0.0.1` when the URL has `?preview=1`**.
   On the deployed GitHub Pages site the parameter is ignored.
-- Messages stay in this browser’s localStorage. Nothing is sent anywhere.
+- Messages stay in this browser’s localStorage; attached photo/voice blobs stay in
+  this browser’s IndexedDB. Nothing is sent anywhere.
 - The preview checks a salted SHA-256 digest of the shared password, so the literal
   password is not in the frontend source. **A client-side password check is not a
   security boundary** — someone with browser access can bypass it. Production uses
@@ -417,6 +506,13 @@ static file list, bump `CACHE_VERSION` in [`sw.js`](sw.js) as well.
 3. Launch it from the Home Screen icon. It opens standalone with the app title
    “Reaper Chat”, safe-area padding and Apple touch icon. Sign in once; enable
    **Keep me signed in on this device** if you want to stay signed in on that phone.
+4. Tap the **bell** in the chat header → **Notifications → Enable notifications**
+   (iOS/iPadOS 16.4 or later) and allow the prompt. Use **Send test** to confirm.
+   If the panel says to add it to the Home Screen first, you are still in a Safari
+   tab: switch to the installed app icon and try again.
+
+The same bell panel explains installation on other phones and browsers. On
+Chrome/Edge it shows an **Install app** button when the browser offers one.
 
 ---
 
@@ -432,13 +528,22 @@ static file list, bump `CACHE_VERSION` in [`sw.js`](sw.js) as well.
    emails. Without a valid Firebase ID token for one of them, direct Firestore REST
    or SDK reads/writes are denied. Rules validate ownership, character limits and
    server timestamps; message text and sender fields cannot be changed after
-   creation.
+   creation. Message documents may carry validated optional `media` metadata
+   (kind, MIME type, size, chunk count, dimensions/duration). Media chunks are
+   write-once base64 documents that only the signed-in member can create under
+   their own sender key, with a fixed size cap and index range; updates and deletes
+   are denied. Media can only be attached when its metadata satisfies the
+   image/voice constraints in `firestore.rules`.
 3. **CSP** restricts scripts/styles/fonts to this origin and `connect-src` to this
    origin plus four explicit HTTPS hosts (`firestore.googleapis.com`,
    `identitytoolkit.googleapis.com`, `securetoken.googleapis.com`,
    `www.googleapis.com`). It contains no `firebaseio.com`, no wildcard Google host
-   and no `ws://`/`wss://` allowance. The app ships no third-party analytics, ad
-   code, remote fonts or CDN scripts.
+   and no `ws://`/`wss://` allowance. `img-src` and `media-src` additionally allow
+   local `blob:` URLs created from attachment bytes already fetched from Firestore.
+   The vendored Auth module uses `initializeAuth` without a popup/redirect resolver,
+   so it does not load Firebase’s optional OAuth/gapi loader from
+   `apis.google.com`. The app ships no third-party analytics, ad code, remote fonts
+   or CDN scripts.
 4. The `firebaseConfig` object is public by design (like all Firebase web apps).
    It contains no password and does not grant access by itself.
 
@@ -448,7 +553,12 @@ The UI uses real `<label>` elements, visible focus rings, native buttons, an
 Escape/arrow-key operable reaction picker, reduced-motion support, and polite live
 announcements for new incoming messages and typing state. Decorative icons and
 avatar initials are hidden from assistive technology; the 16px+ inputs also prevent
-iOS focus zoom.
+iOS focus zoom. The photo viewer and the install/notification sheet are labeled
+modal dialogs with Escape-to-close and Tab focus containment, and closing them
+returns focus to the button that opened them (the photo button is found again even
+if the timeline re-rendered while the viewer was open). Photo and voice controls
+have explicit labels; the custom voice player is a labeled play/pause button that
+updates its accessible name and exposes progress visually.
 
 One deliberate trade-off: the requested iMessage sent colours (`#007AFF` light,
 `#0A84FF` dark) with white 16px text measure about 4.0:1 and 3.6:1 respectively —
@@ -479,6 +589,20 @@ axe-core passes WCAG A/AA checks. If strict AA is required, darken `--sent-bg` t
 - **Preview mode is not security.** The localhost preview uses localStorage and a
   local hash check only for UI testing. It is disabled on the deployed hostname and
   must never be treated as private messaging.
+- **Notifications are local only.** They are displayed by the page/service worker
+  while Reaper Chat is open or still active in the background. There is no Web
+  Push/FCM sender or server component, so a fully closed or suspended app will not
+  wake up or receive an alert. Background delivery is also subject to OS/browser
+  throttling. On iPhone/iPad, web notifications require installing to the Home
+  Screen and iOS/iPadOS 16.4+.
+- **Photos and voice notes are Firestore data, not E2EE.** Up to 6 MB of processed
+  photo/voice bytes are stored as base64 chunks in Firestore and are readable by the
+  two chat members and the Firebase project owner/Admin SDK, just like text
+  messages. Attachments are limited to 12 chunks, images to 1600 px on the long side
+  and voice notes to 2:00. Media reads and writes count against Spark daily quotas;
+  Firestore storage (1 GiB on Spark) holds messages, presence, receipts and media.
+  Write-once partial chunks from a failed media retry cannot be deleted by clients
+  and may need occasional cleanup with the Admin SDK/console.
 - **Lock button** signs the browser session out and clears persisted Firebase auth.
   Anyone with an already-issued ID token could use it until it expires; locking on
   a shared device is not remote device management. To force sign-out everywhere,
@@ -498,9 +622,17 @@ apply.
 
 | Path | Purpose | Fields |
 | --- | --- | --- |
-| `conversations/keury-rossely/messages/{messageId}` | Chat history; content is immutable | `senderKey` (`keury`/`rossely`), `senderName` (`Keury`/`Róssely`), `text` (1–4000 chars), `createdAt` (server timestamp), `updatedAt` (server timestamp; bumped on reaction change), `reactions` map (`keury`/`rossely` → one of ❤️ 😂 👍 👎 😮 😢) |
+| `conversations/keury-rossely/messages/{messageId}` | Chat history; content is immutable | `senderKey` (`keury`/`rossely`), `senderName` (`Keury`/`Róssely`), `text` (0–4000 chars; empty only when `media` is present), `createdAt` (server timestamp), `updatedAt` (server timestamp; bumped on reaction change), `reactions` map (`keury`/`rossely` → one of ❤️ 😂 👍 👎 😮 😢), optional `media` map (`id`, `kind` `image`/`voice`, `mime`, `size`, `chunkCount`, `width`, `height`, `durationMs`) |
+| `conversations/keury-rossely/media/{mediaId}/chunks/{index}` | Write-once attachment bytes | `senderKey`, `index` (0–11), `data` (base64 of ≤ 512 KiB raw bytes, ≤ 700,000 chars). The sender uploads all chunks before creating the message that references `mediaId`. |
 | `conversations/keury-rossely/presence/{keury\|rossely}` | Live status / typing heartbeat | `profileKey`, `name`, `active`, `isTyping`, `lastSeenAt`, `typingUpdatedAt` (server timestamps) |
 | `conversations/keury-rossely/receipts/{keury\|rossely}` | Read watermark | `profileKey`, `lastReadAt` (server timestamp) |
+
+Media loading reads the message’s `chunkCount` chunks in `index` order, requires
+every one, base64-decodes them and checks that the total equals `size` before
+creating the local `blob:` URL. Chunk updates and deletes are denied. Retrying a
+failed media message uses a fresh media id, so chunks from the failed attempt can
+remain unreferenced; they are not visible in the chat and can only be removed with
+the Admin SDK or Firebase console.
 
 How receipts work:
 
@@ -581,6 +713,12 @@ Google host and no WebSocket scheme in `connect-src`. Even a stray library call
 outside that list would be blocked by the browser rather than sent to the blocked
 host.
 
+The Auth module is initialized with `initializeAuth(app, { persistence: [...] })`
+and no popup/redirect resolver, so it does not load Firebase’s optional OAuth/gapi
+helper from `apis.google.com` (which Firebase would otherwise request proactively
+on some mobile browsers). Displaying photos and voice notes uses local `blob:` URLs
+in `img-src`/`media-src`; no additional network origin is involved.
+
 ### Automatic HTTPS safety poll (2–3 second fallback)
 
 Long-polling is the primary transport, but the adapter does **not** rely on a
@@ -612,6 +750,12 @@ newer session has started. It also polls immediately when the browser fires
 > quota; check the current Firebase pricing if you expect that pattern. The
 > interval is the single constant `SAFETY_POLL_INTERVAL_MS` in
 > [`js/backend-firebase.js`](js/backend-firebase.js) if you need to tune it.
+
+> **Media quota note:** uploading a photo/voice note writes one Firestore document
+> per 512 KiB chunk plus the message document. Opening that message (or reloading
+> the chat) reads one document per chunk, cached in memory for the session. On the
+> Spark plan the free daily write quota and 1 GiB Firestore storage limit therefore
+> apply to media too; retries may leave unreferenced write-once chunks.
 
 **What this means in practice:**
 
@@ -645,9 +789,11 @@ connection.
 
 ## Verification / tests
 
-`npm test` runs 15 dependency-free Node tests for name normalization, account
-mapping, formatting, Firebase configuration validation, forced long-polling, the
-3-second safety poll, and the no-`firebaseio`/no-WebSocket CSP.
+`npm test` runs 16 dependency-free Node tests for name normalization, account
+mapping, formatting (including voice-note durations), Firebase configuration
+validation, forced long-polling, the 3-second safety poll, and the CSP (no
+`firebaseio`/WebSocket, explicit Google hosts, and local `blob:` allowed for photo
+and voice elements).
 
 This deliverable was checked in real Chrome (desktop 1440×900 and iPhone-sized
 390×844 touch viewport) against the localhost preview:
@@ -661,6 +807,31 @@ This deliverable was checked in real Chrome (desktop 1440×900 and iPhone-sized
   within the visual viewport), 16px+ inputs, no horizontal overflow;
 - PWA manifest/meta tags, service-worker cache population, and an offline reload
   of the cached shell.
+
+The media/notifications release was additionally verified in real Chrome (headless,
+1440×900 desktop and a 390×844 iPhone-emulated viewport) against the live
+`kryreaper-chat` project using a temporary, isolated `reaperchat-test` conversation,
+so the real `keury-rossely` conversation was never modified. A reversible test-only
+rules exception allowed that conversation while the checks ran; it was removed and
+the final rules redeployed afterward, and all test messages, presence, receipts and
+media chunks were deleted. Verified:
+
+- photo picker, preview/remove, caption, and sending with no caption; a generated
+  1200×900 noise PNG was compressed to a 774,863-byte JPEG and uploaded as 2 chunks
+  with “Uploading photo… NN%” progress; the receiver loaded it, matched dimensions
+  and caption, reacted, opened the full-screen viewer with a blob Save link, and
+  restored it from Firestore after a reload;
+- fake-microphone recording: cancel path, then a ~2.3 s WebM/Opus note; preview,
+  upload, receiver play/pause/resume-to-end with progress bars, and reload;
+- service-worker test notification, toggle off/on, backgrounded receiver
+  notifications for a voice note (“Voice note”) and a text message (with unread
+  count in the title), and no incoming notification in the sender tab;
+- PWA manifest + active service worker, synthetic `beforeinstallprompt` install
+  flow, iPhone “Add to Home Screen” guidance, installed-mode iPhone panel copy, and
+  no horizontal overflow at 390 px;
+- network/console audit: only localhost, `firestore.googleapis.com` and
+  `identitytoolkit.googleapis.com` origins; zero WebSockets, zero `firebaseio.com`,
+  zero `apis.google.com` requests and zero console errors.
 
 The production adapter was also exercised end-to-end against local **Firebase Auth
 and Firestore emulators** (using test-only emulator connection calls in a temporary
@@ -678,10 +849,11 @@ copy, not shipped in this folder):
 - a member could not rewrite message text, write another member’s reaction or write
   the other member’s presence (`403` in each case).
 
-The emulator proved the rules compile and behave as described, but it is not your
-production project. Paste your keys and repeat the short
-[Step 2.7](#step-27--test-with-real-firebase-before-publishing) checklist after
-creating your Firebase project.
+The emulator proved the rules compile and behave as described. This copy is already
+connected to the live **`kryreaper-chat`** project, and its final rules were compiled
+and deployed with the Firebase CLI. Whenever `firebase/firestore.rules` changes,
+redeploy it (Section 2.5) and repeat the short
+[Step 2.7](#step-27--test-with-real-firebase-before-publishing) checklist.
 
 ---
 
@@ -689,7 +861,7 @@ creating your Firebase project.
 
 | Symptom | Fix |
 | --- | --- |
-| “Firebase isn’t connected yet” / “Connect your private room” | `firebase-config.js` still has placeholders or a required key is empty. Paste `apiKey`, `authDomain`, `projectId`, `appId` from Firebase and reload. |
+| “Firebase isn’t connected yet” / “Connect your private room” | A fresh copy’s `firebase-config.js` still has placeholders or a required key is empty. This production copy is already connected; when rebuilding, paste `apiKey`, `authDomain`, `projectId`, `appId` from Firebase and reload. |
 | “Email/Password sign-in isn’t enabled…” / `auth/operation-not-allowed` | Enable Email/Password in **Authentication → Sign-in method**, then retry. |
 | “That name and password don’t match.” | Check the name is only Keury or Róssely (accents/case are fine), password is exactly `Reaper` (case-sensitive unless you changed it), and both Auth users exist with the exact `.invalid` emails. |
 | Banner: “Firebase denied access…” | Publish `firebase/firestore.rules` in **Firestore → Rules**. Confirm Auth user emails are exactly `keury@reaperchat.invalid` and `rossely@reaperchat.invalid`. |
@@ -702,6 +874,12 @@ creating your Firebase project.
 | Site shows an old version after a deploy | GitHub Pages propagation delay; wait for the Actions run. The service worker is network-first for app files, so reload once online. As a last resort clear site data or bump `CACHE_VERSION` in `sw.js`. |
 | `Pages` gives 404 at `/chat` | Ensure the file is at `chat/index.html` in the root of the `kryreaper.github.io` repo, the Pages source is the repo root of the branch you pushed, and the folder name is lowercase `chat`. |
 | Images/icons missing | Deploy the whole `chat/` folder including `assets/`, `js/`, `vendor/` and `manifest.webmanifest`; don’t copy only `index.html`. |
+| “Microphone permission is blocked…” / voice recording won’t start | Allow microphone access for the site in the browser’s site settings (and close other apps using the mic), then try again. Recording needs HTTPS or localhost. |
+| Photo won’t attach / “Couldn’t prepare that photo” | Choose a normal JPEG, PNG or WebP image under 45 MB. SVG is rejected and HEIC may not decode in all browsers; the processed JPEG must be ≤ 6 MB. |
+| Notifications say “blocked” | Open the browser’s site settings (lock/tune icon in the address bar), allow notifications for the site, then return to the bell panel and enable them again. |
+| Notifications only arrive while the app is open/active | Expected for this release: alerts are generated locally while the app is running. Alerts while completely closed require a Web Push/FCM sender, which is not configured. On iPhone/iPad, install to the Home Screen and use iOS/iPadOS 16.4+. |
+| No “Install app” button in the bell panel | The browser did not offer an install prompt. Use the browser menu’s Install app / Add to Home screen action; on iPhone use Safari’s Share → Add to Home Screen. The panel shows the same guidance. |
+| Voice note won’t play | The browser may not support the recorded container. Try Chrome/Edge on Android/desktop or Safari on iOS; re-record on the device if needed. |
 | Forgot password | Firebase console → Authentication → Users → reset password for both users. Synthetic emails don’t receive reset links. |
 
 For deeper debugging, open browser DevTools → Console/Network. The app logs Firebase
