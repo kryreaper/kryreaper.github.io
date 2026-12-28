@@ -1,0 +1,14 @@
+{
+  "name": "reaper-chat",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Static private chat for kryreaper.github.io/chat — Firebase Auth + Firestore, no runtime build step.",
+  "scripts": {
+    "serve": "node tools/serve.mjs",
+    "test": "node --test tests/*.test.mjs"
+  },
+  "engines": {
+    "node": ">=20"
+  }
+}

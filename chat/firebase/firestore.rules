@@ -1,0 +1,157 @@
+rules_version = '2';
+
+// Reaper Chat — Firestore Security Rules
+// =====================================
+// Data model (everything lives under one fixed conversation):
+//   conversations/keury-rossely/messages/{messageId}
+//   conversations/keury-rossely/presence/{keury|rossely}
+//   conversations/keury-rossely/receipts/{keury|rossely}
+//
+// Access is limited to the two Firebase Authentication users below. The email
+// domain "reaperchat.invalid" is a non-routable identifier, not a real mailbox.
+// If you change CHAT_SETTINGS.accountEmailDomain or the conversation id, update
+// this file to match and publish the rules again.
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    function signedIn() {
+      return request.auth != null && request.auth.token.email != null;
+    }
+
+    function accountEmail() {
+      return request.auth.token.email;
+    }
+
+    function isKeury() {
+      return signedIn() && accountEmail() == 'keury@reaperchat.invalid';
+    }
+
+    function isRossely() {
+      return signedIn() && accountEmail() == 'rossely@reaperchat.invalid';
+    }
+
+    function isMember() {
+      return isKeury() || isRossely();
+    }
+
+    function myKey() {
+      return isKeury() ? 'keury' : (isRossely() ? 'rossely' : 'unknown');
+    }
+
+    function nameFor(key) {
+      return key == 'keury' ? 'Keury' : (key == 'rossely' ? 'Róssely' : '');
+    }
+
+    function isChat(conversationId) {
+      return conversationId == 'keury-rossely';
+    }
+
+    function messageFields() {
+      return ['senderKey', 'senderName', 'text', 'createdAt', 'updatedAt', 'reactions'];
+    }
+
+    // A new message must be authored by the signed-in member, timestamped by
+    // the server, between 1 and 4000 characters, and start with no reactions.
+    function validNewMessage() {
+      let data = request.resource.data;
+      return data.keys().hasOnly(messageFields())
+        && data.senderKey == myKey()
+        && data.senderName == nameFor(myKey())
+        && data.text is string
+        && data.text.size() > 0
+        && data.text.size() <= 4000
+        && data.createdAt == request.time
+        && data.updatedAt == request.time
+        && data.reactions is map
+        && data.reactions.keys().size() == 0;
+    }
+
+    // Existing messages are immutable except for the signed-in member's own
+    // reaction key and the server-timestamped updatedAt marker (used by the
+    // client's incremental safety poll). The other person's reaction and all
+    // message content are locked. A member may add, change or remove only their
+    // own reaction.
+    function validReactionUpdate() {
+      let before = resource.data;
+      let after = request.resource.data;
+      let changed = after.diff(before).affectedKeys();
+      let reactionChanges = after.reactions.diff(before.reactions).affectedKeys();
+      return changed.hasOnly(['reactions', 'updatedAt'])
+        && after.updatedAt == request.time
+        && reactionChanges.hasOnly([myKey()])
+        && after.reactions.keys().hasOnly(['keury', 'rossely'])
+        && (
+          !after.reactions.keys().hasAny([myKey()])
+          || after.reactions[myKey()] in ['❤️', '😂', '👍', '👎', '😮', '😢']
+        );
+    }
+
+    // Presence is one full-document overwrite per heartbeat. A member can only
+    // write their own profile key and must use server timestamps.
+    function validPresence(key) {
+      let data = request.resource.data;
+      return key == myKey()
+        && data.keys().hasOnly([
+          'profileKey',
+          'name',
+          'active',
+          'isTyping',
+          'lastSeenAt',
+          'typingUpdatedAt'
+        ])
+        && data.profileKey == myKey()
+        && data.name == nameFor(myKey())
+        && data.active is bool
+        && data.isTyping is bool
+        && data.lastSeenAt == request.time
+        && data.typingUpdatedAt == request.time;
+    }
+
+    // A read receipt is a server-timestamped watermark owned by one member.
+    // Read state is derived by comparing this timestamp with message createdAt,
+    // so message documents never need to be rewritten just to mark them read.
+    function validReceipt(key) {
+      let data = request.resource.data;
+      return key == myKey()
+        && data.keys().hasOnly(['profileKey', 'lastReadAt'])
+        && data.profileKey == myKey()
+        && data.lastReadAt == request.time;
+    }
+
+    match /conversations/{conversationId}/messages/{messageId} {
+      allow read: if isMember() && isChat(conversationId);
+      allow create: if isMember() && isChat(conversationId) && validNewMessage();
+      allow update: if isMember()
+        && isChat(conversationId)
+        && validReactionUpdate()
+        && resource.data.keys().hasOnly(messageFields())
+        && resource.data.senderKey in ['keury', 'rossely']
+        && resource.data.senderName == nameFor(resource.data.senderKey)
+        && resource.data.text is string
+        && resource.data.createdAt is timestamp
+        && resource.data.reactions is map;
+      allow delete: if false;
+    }
+
+    match /conversations/{conversationId}/presence/{profileKey} {
+      allow read: if isMember() && isChat(conversationId);
+      allow create, update: if isMember()
+        && isChat(conversationId)
+        && validPresence(profileKey);
+      allow delete: if false;
+    }
+
+    match /conversations/{conversationId}/receipts/{profileKey} {
+      allow read: if isMember() && isChat(conversationId);
+      allow create, update: if isMember()
+        && isChat(conversationId)
+        && validReceipt(profileKey);
+      allow delete: if false;
+    }
+
+    // Every other path in the database is denied by default. No parent
+    // conversation document needs to exist; Firestore permits subcollections
+    // under a missing parent document and these rules still apply.
+  }
+}

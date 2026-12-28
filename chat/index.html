@@ -1,0 +1,280 @@
+<!doctype html>
+<html lang="en" data-theme="light" data-theme-mode="system">
+  <head>
+    <meta charset="utf-8" />
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; font-src 'self'; connect-src 'self' https://firestore.googleapis.com https://identitytoolkit.googleapis.com https://securetoken.googleapis.com https://www.googleapis.com; frame-src 'none'; object-src 'none'; base-uri 'self'; form-action 'self'; manifest-src 'self'; worker-src 'self'"
+    />
+    <meta name="referrer" content="strict-origin-when-cross-origin" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content" />
+    <meta name="format-detection" content="telephone=no, date=no, address=no, email=no, url=no" />
+    <meta name="description" content="A private, real-time chat for Keury and Róssely." />
+    <meta name="color-scheme" content="light dark" />
+    <meta name="theme-color" content="#ffffff" />
+
+    <meta name="mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-title" content="Reaper Chat" />
+    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+
+    <title>Reaper Chat — Private</title>
+    <link rel="manifest" href="./manifest.webmanifest" />
+    <link rel="icon" type="image/svg+xml" href="./assets/favicon.svg" />
+    <link rel="apple-touch-icon" href="./assets/apple-touch-icon.png" />
+    <link rel="stylesheet" href="./styles.css" />
+    <!-- Applies the saved light/dark theme before the first paint. -->
+    <script src="./js/theme-init.js"></script>
+  </head>
+  <body data-view="boot">
+    <div class="ambient" aria-hidden="true"></div>
+
+    <main id="mainContent" class="viewport">
+      <!-- Boot ---------------------------------------------------------------->
+      <section id="bootView" class="boot-view" aria-label="Opening Reaper Chat">
+        <div class="brand-mark brand-mark-large" aria-hidden="true">
+          <svg viewBox="0 0 64 64" role="presentation">
+            <path fill="#fff" d="M10.5 21.5A9.5 9.5 0 0 1 20 12h24a9.5 9.5 0 0 1 9.5 9.5v9A9.5 9.5 0 0 1 44 40H31L19 49V39.2a9.5 9.5 0 0 1-8.5-9.4v-8.3Z"/>
+            <circle cx="23.2" cy="25.5" r="2.45" fill="#007AFF"/>
+            <circle cx="31.5" cy="25.5" r="2.45" fill="#007AFF"/>
+            <circle cx="39.8" cy="25.5" r="2.45" fill="#007AFF"/>
+            <circle cx="46.5" cy="46" r="10.5" fill="#fff"/>
+            <path d="M42.4 45V42.8a4.1 4.1 0 0 1 8.2 0V45" fill="none" stroke="#007AFF" stroke-width="2.8" stroke-linecap="round"/>
+            <rect x="40.8" y="44.2" width="11.4" height="9.6" rx="2.6" fill="#007AFF"/>
+            <circle cx="46.5" cy="48.1" r="1.3" fill="#fff"/>
+            <path d="M46.5 48.8v2" fill="none" stroke="#fff" stroke-width="1.5" stroke-linecap="round"/>
+          </svg>
+        </div>
+        <div class="boot-spinner" aria-hidden="true"></div>
+        <p>Opening your private chat…</p>
+      </section>
+
+      <!-- Sign in ------------------------------------------------------------->
+      <section id="authView" class="auth-view" aria-labelledby="authTitle" hidden>
+        <button class="icon-button auth-theme" type="button" data-theme-toggle>
+          <span data-icon="system"></span>
+        </button>
+
+        <div class="auth-inner">
+          <div class="auth-card">
+            <div class="brand-mark brand-mark-large auth-mark" aria-hidden="true">
+              <svg viewBox="0 0 64 64" role="presentation">
+                <path fill="#fff" d="M10.5 21.5A9.5 9.5 0 0 1 20 12h24a9.5 9.5 0 0 1 9.5 9.5v9A9.5 9.5 0 0 1 44 40H31L19 49V39.2a9.5 9.5 0 0 1-8.5-9.4v-8.3Z"/>
+                <circle cx="23.2" cy="25.5" r="2.45" fill="#007AFF"/>
+                <circle cx="31.5" cy="25.5" r="2.45" fill="#007AFF"/>
+                <circle cx="39.8" cy="25.5" r="2.45" fill="#007AFF"/>
+                <circle cx="46.5" cy="46" r="10.5" fill="#fff"/>
+                <path d="M42.4 45V42.8a4.1 4.1 0 0 1 8.2 0V45" fill="none" stroke="#007AFF" stroke-width="2.8" stroke-linecap="round"/>
+                <rect x="40.8" y="44.2" width="11.4" height="9.6" rx="2.6" fill="#007AFF"/>
+                <circle cx="46.5" cy="48.1" r="1.3" fill="#fff"/>
+                <path d="M46.5 48.8v2" fill="none" stroke="#fff" stroke-width="1.5" stroke-linecap="round"/>
+              </svg>
+            </div>
+
+            <p class="eyebrow">REAPER CHAT</p>
+            <h1 id="authTitle" class="auth-title">Just between us.</h1>
+            <p id="authSubtitle" class="auth-subtitle">Sign in to your private conversation.</p>
+
+            <div id="previewNotice" class="notice notice-preview" role="status" hidden>
+              <span class="notice-pill">Preview</span>
+              <p>Local preview only. Messages stay in this browser and sync between its tabs. Firebase is not connected.</p>
+            </div>
+
+            <form id="loginForm" class="login-form" novalidate>
+              <div class="field" id="nameField">
+                <div class="label-row">
+                  <label for="nameInput">Name</label>
+                </div>
+                <div class="input-shell">
+                  <input
+                    id="nameInput"
+                    name="username"
+                    type="text"
+                    autocomplete="username"
+                    autocapitalize="words"
+                    autocorrect="off"
+                    spellcheck="false"
+                    maxlength="40"
+                    placeholder="Keury or Róssely"
+                    aria-describedby="nameError"
+                    required
+                  />
+                </div>
+                <p id="nameError" class="field-error" role="alert" hidden></p>
+              </div>
+
+              <div class="field" id="passwordField">
+                <div class="label-row">
+                  <label for="passwordInput">Password</label>
+                  <span id="capsHint" class="caps-hint" hidden>Caps Lock is on</span>
+                </div>
+                <div class="input-shell input-shell-password">
+                  <input
+                    id="passwordInput"
+                    name="password"
+                    type="password"
+                    autocomplete="current-password"
+                    autocapitalize="off"
+                    autocorrect="off"
+                    spellcheck="false"
+                    placeholder="Your shared password"
+                    aria-describedby="passwordError"
+                    required
+                  />
+                  <button
+                    id="togglePassword"
+                    class="password-toggle"
+                    type="button"
+                    aria-label="Show password"
+                    aria-pressed="false"
+                  >
+                    <span data-icon="eye"></span>
+                  </button>
+                </div>
+                <p id="passwordError" class="field-error" role="alert" hidden></p>
+              </div>
+
+              <label class="checkbox-row" for="rememberInput">
+                <input id="rememberInput" name="remember" type="checkbox" checked />
+                <span class="checkbox-box" aria-hidden="true"></span>
+                <span>Keep me signed in on this device</span>
+              </label>
+
+              <p id="formError" class="form-error" role="alert" hidden></p>
+
+              <button id="loginButton" class="primary-button" type="submit">
+                <span id="loginButtonLabel">Unlock conversation</span>
+                <span id="loginSpinner" class="button-spinner" aria-hidden="true" hidden></span>
+              </button>
+            </form>
+
+            <div id="setupNotice" class="notice notice-setup" role="status" hidden>
+              <span class="notice-icon" aria-hidden="true">!</span>
+              <div>
+                <strong>Firebase isn’t connected yet.</strong>
+                <p id="setupNoticeText">
+                  Paste your project keys into <code>firebase-config.js</code> and follow
+                  <code>README.md</code> in this folder. The chat unlocks on the next page load.
+                </p>
+              </div>
+            </div>
+
+            <button id="previewButton" class="secondary-button" type="button" hidden>
+              Open local preview
+            </button>
+
+            <div class="trust-note">
+              <span class="trust-icon" data-icon="lock"></span>
+              <p id="trustCopy">
+                Only Keury and Róssely can open this chat. Sign-in and data access are
+                enforced by Firebase Authentication and Firestore rules.
+              </p>
+            </div>
+          </div>
+
+          <p class="auth-footer">Private by design <span aria-hidden="true">·</span> No ads <span aria-hidden="true">·</span> No trackers</p>
+        </div>
+      </section>
+
+      <!-- Chat ---------------------------------------------------------------->
+      <section id="chatView" class="chat-view" aria-label="Private conversation" hidden>
+        <div class="app-frame">
+          <header class="chat-header">
+            <div class="contact">
+              <div id="otherAvatar" class="avatar avatar-large" aria-hidden="true">R</div>
+              <div class="contact-copy">
+                <h1 id="otherName">Róssely</h1>
+                <p id="presenceText" class="presence" data-state="connecting">
+                  <span class="presence-dot" aria-hidden="true"></span>
+                  <span id="presenceLabel">Connecting…</span>
+                </p>
+              </div>
+            </div>
+
+            <div class="header-actions">
+              <span id="previewBadge" class="preview-badge" title="Local preview — Firebase is not connected" hidden>Preview</span>
+              <button class="icon-button" type="button" data-theme-toggle>
+                <span data-icon="system"></span>
+              </button>
+              <button id="lockButton" class="lock-button" type="button" aria-label="Lock chat and sign out" title="Lock chat (sign out)">
+                <span class="lock-icon" data-icon="lock"></span>
+                <span class="lock-label">Lock</span>
+              </button>
+            </div>
+          </header>
+
+          <div id="connectionBanner" class="connection-banner" role="status" hidden></div>
+
+          <div class="conversation-wrap">
+            <div id="thread" class="thread-scroll" tabindex="-1">
+              <div id="chatLoading" class="chat-loading" role="status">
+                <span class="spinner" aria-hidden="true"></span>
+                <span>Loading messages…</span>
+              </div>
+
+              <div id="emptyState" class="empty-state" hidden>
+                <div class="empty-icon" aria-hidden="true"><span data-icon="message-empty"></span></div>
+                <h2>No messages yet</h2>
+                <p>
+                  Say hello to <span id="emptyOtherName">Róssely</span>. Only Keury and
+                  Róssely can open this chat.
+                </p>
+              </div>
+
+              <div id="messageList" class="message-list" role="region" aria-label="Conversation messages"></div>
+
+              <div id="typingRow" class="typing-row" aria-hidden="true" hidden>
+                <div class="typing-bubble">
+                  <span class="typing-dot"></span>
+                  <span class="typing-dot"></span>
+                  <span class="typing-dot"></span>
+                </div>
+              </div>
+            </div>
+
+            <button id="jumpLatest" class="jump-latest" type="button" hidden>
+              <span id="jumpLatestLabel">Jump to latest</span>
+              <span class="jump-icon" data-icon="chevron-down"></span>
+            </button>
+          </div>
+
+          <footer class="composer-area">
+            <form id="composerForm" class="composer">
+              <div class="composer-field">
+                <label class="sr-only" for="composerInput">Message</label>
+                <textarea
+                  id="composerInput"
+                  name="message"
+                  rows="1"
+                  maxlength="4000"
+                  placeholder="Message Róssely…"
+                  enterkeyhint="send"
+                  autocomplete="off"
+                  autocapitalize="sentences"
+                  spellcheck="true"
+                ></textarea>
+                <span id="charCount" class="char-count" aria-hidden="true" hidden></span>
+              </div>
+              <button id="sendButton" class="send-button" type="submit" aria-label="Send message" disabled>
+                <span data-icon="arrow-up"></span>
+              </button>
+            </form>
+            <p id="composerHint" class="composer-hint">Enter to send <span aria-hidden="true">·</span> Shift + Enter for a new line</p>
+          </footer>
+        </div>
+      </section>
+    </main>
+
+    <!-- Floating, keyboard-accessible reaction picker ------------------------->
+    <div id="reactionPicker" class="reaction-picker" role="dialog" aria-label="Choose a reaction" hidden></div>
+
+    <div id="srAnnouncer" class="sr-only" aria-live="polite" aria-atomic="true"></div>
+    <div id="toastRegion" class="toast-region" aria-live="polite"></div>
+
+    <noscript>
+      <div class="noscript">Reaper Chat needs JavaScript enabled to open the conversation.</div>
+    </noscript>
+
+    <script type="module" src="./app.js"></script>
+  </body>
+</html>
