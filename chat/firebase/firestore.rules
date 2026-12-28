@@ -49,7 +49,7 @@ service cloud.firestore {
     }
 
     function messageFields() {
-      return ['senderKey', 'senderName', 'text', 'createdAt', 'updatedAt', 'reactions', 'media'];
+      return ['senderKey', 'senderName', 'text', 'createdAt', 'updatedAt', 'reactions', 'media', 'replyTo'];
     }
 
     function mediaFields() {
@@ -100,13 +100,37 @@ service cloud.firestore {
         );
     }
 
+    function replyToFields() {
+      return ['id', 'senderKey', 'senderName', 'preview', 'kind'];
+    }
+
+    // Optional quoted-reply snapshot. The preview is stored on the reply so a
+    // later removal of the original message from the console can never break the
+    // bubble; the original id is retained so the client can jump back to it.
+    function validReplyTo(replyTo) {
+      return replyTo is map
+        && replyTo.keys().hasOnly(replyToFields())
+        && replyTo.keys().hasAll(replyToFields())
+        && replyTo.id is string
+        && replyTo.id.size() >= 8
+        && replyTo.id.size() <= 128
+        && replyTo.id.matches('^[A-Za-z0-9-]+$')
+        && replyTo.senderKey in ['keury', 'rossely']
+        && replyTo.senderName == nameFor(replyTo.senderKey)
+        && replyTo.kind in ['text', 'image', 'voice']
+        && replyTo.preview is string
+        && replyTo.preview.size() > 0
+        && replyTo.preview.size() <= 240;
+    }
+
     // A new message must be authored by the signed-in member, timestamped by
     // the server, start with no reactions, and carry either text (1–4000
     // characters) or validated photo/voice media metadata (text is then an
-    // optional caption).
+    // optional caption). It may also quote one earlier message snapshot.
     function validNewMessage() {
       let data = request.resource.data;
       let hasMedia = data.keys().hasAny(['media']);
+      let hasReply = data.keys().hasAny(['replyTo']);
       return data.keys().hasOnly(messageFields())
         && data.senderKey == myKey()
         && data.senderName == nameFor(myKey())
@@ -117,7 +141,8 @@ service cloud.firestore {
         && data.updatedAt == request.time
         && data.reactions is map
         && data.reactions.keys().size() == 0
-        && (!hasMedia || validMedia(data.media));
+        && (!hasMedia || validMedia(data.media))
+        && (!hasReply || validReplyTo(data.replyTo));
     }
 
     // Existing messages are immutable except for the signed-in member's own

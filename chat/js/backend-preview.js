@@ -26,6 +26,8 @@ const PASSWORD_HASH =
 
 const REACTION_EMOJIS = new Set(["❤️", "😂", "👍", "👎", "😮", "😢"]);
 const PROFILE_KEYS = PROFILE_LIST.map((profile) => profile.key);
+const REPLY_KINDS = new Set(["text", "image", "voice"]);
+const REPLY_ID_PATTERN = /^[A-Za-z0-9-]{8,128}$/;
 
 function makeError(code, message) {
   const error = new Error(message);
@@ -84,6 +86,24 @@ function sanitizeMedia(media) {
     width: Math.max(0, Number(media.width) || 0),
     height: Math.max(0, Number(media.height) || 0),
     durationMs: Math.max(0, Number(media.durationMs) || 0),
+  };
+}
+
+function normalizeReplyTo(replyTo) {
+  if (!replyTo || typeof replyTo !== "object") return null;
+  const id = typeof replyTo.id === "string" ? replyTo.id : "";
+  const senderKey = replyTo.senderKey;
+  if (!REPLY_ID_PATTERN.test(id) || !PROFILE_KEYS.includes(senderKey)) return null;
+  const kind = REPLY_KINDS.has(replyTo.kind) ? replyTo.kind : "";
+  if (!kind) return null;
+  const preview = typeof replyTo.preview === "string" ? replyTo.preview.trim().slice(0, 240) : "";
+  if (!preview) return null;
+  return {
+    id,
+    senderKey,
+    senderName: PROFILES[senderKey].name,
+    preview,
+    kind,
   };
 }
 
@@ -150,6 +170,7 @@ function normalizeState(raw) {
         createdAtMs: message.createdAtMs,
         reactions: sanitizeReactions(message.reactions),
         media: sanitizeMedia(message.media),
+        replyTo: normalizeReplyTo(message.replyTo),
       };
     }
   }
@@ -198,6 +219,7 @@ function normalizeMessage(record) {
     createdAt: new Date(record.createdAtMs),
     reactions: { ...record.reactions },
     media: record.media ? { ...record.media } : null,
+    replyTo: record.replyTo ? { ...record.replyTo } : null,
   };
 }
 
@@ -496,7 +518,7 @@ export function createPreviewBackend() {
     });
   }
 
-  async function sendMessage({ id, text, media = null, onProgress = null }) {
+  async function sendMessage({ id, text, media = null, replyTo = null, onProgress = null }) {
     if (!profile) throw makeError("unauthenticated", "Not signed in.");
     if (typeof id !== "string" || id.length < 8 || id.length > 128) {
       throw makeError("invalid-argument", "Invalid message id.");
@@ -507,6 +529,13 @@ export function createPreviewBackend() {
     }
     if (!media && cleanText.length < 1) {
       throw makeError("invalid-argument", "A message needs text or an attachment.");
+    }
+    let storedReplyTo = null;
+    if (replyTo) {
+      storedReplyTo = normalizeReplyTo(replyTo);
+      if (!storedReplyTo || storedReplyTo.id === id) {
+        throw makeError("invalid-argument", "Invalid reply target.");
+      }
     }
 
     // Keep the sender identity captured at call time; wait outside the lock so
@@ -564,6 +593,7 @@ export function createPreviewBackend() {
         createdAtMs: Date.now(),
         reactions: {},
         media: storedMedia,
+        replyTo: storedReplyTo,
       };
       writeState(state, "messages");
       return id;

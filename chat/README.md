@@ -19,7 +19,8 @@ the long-lived stream. See [Network compatibility](#network-compatibility-and-re
 > domain have been created. The site is published from `main` in
 > `kryreaper/kryreaper.github.io` at <https://kryreaper.github.io/chat/>.
 > The current release adds Firestore-stored photos and voice notes, the
-> install/notification panel, and the matching deployed Firestore rules.
+> install/notification panel, swipe/arrow quoted replies, and the matching
+> deployed Firestore rules.
 > **You do not need to repeat Section 2 to use it** — that section remains as the
 > exact recreation/replacement guide.
 
@@ -48,6 +49,15 @@ the **Keep it with you** install and notification panel:
 
 ![Install and notifications panel on iPhone](docs/app-panel.png)
 
+### Reply screenshots
+
+| Desktop quoted reply | iPhone swipe-to-reply |
+| --- | --- |
+| ![Desktop conversation with quoted replies](docs/reply-desktop.png) | ![iPhone conversation with a swipe-to-reply quote](docs/reply-mobile.png) |
+
+These reply screenshots were also captured during automated verification in an
+isolated test conversation.
+
 ## What you get
 
 - Name + password login for **Keury** and **Róssely** only.
@@ -57,6 +67,13 @@ the **Keep it with you** install and notification panel:
     frontend source code.
 - Real-time messages, typing indicator, online / last-seen status, read receipts
   (“Sent”, “Delivered”, “Read”) and persistent full history.
+- **Swipe or tap the reply arrow.** On a phone, swipe a message to the right; a
+  curved reply arrow appears and turns blue when you can let go to start a reply.
+  On desktop, hover a message and use the reply arrow beside the smiley, or drag
+  the message to the right with the mouse. The composer shows a “Replying to…”
+  bar with a cancel button; sent replies show a quoted snippet, and tapping the
+  quote jumps to and highlights the original message. See
+  [Replying to a message](#replying-to-a-message) for details.
 - **Photo uploads.** Attach a JPEG, PNG or WebP image (camera, gallery or file
   picker); the app scales it to at most 1600 px on the long side, flattens it onto
   white and compresses it to JPEG before sending. Add an optional caption. Tap a
@@ -81,7 +98,8 @@ the **Keep it with you** install and notification panel:
 - Light / Dark / System theme toggle, saved per device.
 - Desktop keyboard support: `Enter` sends, `Shift + Enter` adds a newline,
   `Cmd/Ctrl + Enter` also sends, `Esc` closes the reaction picker, and
-  `Cmd/Ctrl + Shift + L` locks the chat.
+  `Esc` cancels a reply while the composer is focused; `Cmd/Ctrl + Shift + L`
+  locks the chat. The reply arrow is a real, tabbable button.
 - iPhone-first details: `100dvh` with a `visualViewport` height fallback,
   `viewport-fit=cover`, safe-area insets, 16px+ inputs (no focus auto-zoom),
   standalone web-app meta tags, installable PWA manifest, Apple touch icon and an
@@ -120,6 +138,29 @@ the **Keep it with you** install and notification panel:
   under a fresh media id. Chunks are write-once and cannot be deleted by chat
   clients, so chunks from a partial failed attempt remain unreferenced (invisible in
   the conversation) until removed with the Firebase console or Admin SDK.
+
+### Replying to a message
+
+- **Swipe right on any message.** While you drag, the bubble follows your finger
+  and a curved reply arrow appears in the gap. When the arrow turns blue (about
+  56 px of travel), release to start the reply; letting go earlier snaps the bubble
+  back. The same drag works with a mouse on desktop. Vertical drags still scroll
+  the conversation normally.
+- **Or click the reply arrow.** On desktop, hover a message (or Tab to it) and click
+  the curved-arrow button beside the smiley. The persistent arrow is hidden on
+  touch layouts, where swiping is the gesture.
+- The composer shows a **Replying to Keury/Róssely** bar (or “yourself” for your own
+  message) with a preview and an X. Cancel with the X, or press `Esc` while the
+  composer is focused. You can add text, a photo or a voice note to a reply.
+- A sent reply shows a quote inside its bubble with the original sender, a short
+  preview (up to 200 characters) and an image or microphone icon when the original
+  was a photo/voice note. Tap or click the quote to scroll to and highlight the
+  original message. If the original was later removed in the Firebase console, the
+  stored preview still displays and the jump shows a short “not available” notice.
+- The stored `replyTo` snapshot has `id`, `senderKey`, `senderName`, `preview` and
+  `kind` (`text`, `image` or `voice`). Rules validate the fields and limit the
+  preview to 240 characters; like the rest of a message, a reply snapshot cannot be
+  edited after creation.
 
 ### Notifications and installing the app
 
@@ -559,6 +600,9 @@ returns focus to the button that opened them (the photo button is found again ev
 if the timeline re-rendered while the viewer was open). Photo and voice controls
 have explicit labels; the custom voice player is a labeled play/pause button that
 updates its accessible name and exposes progress visually.
+On desktop, every message also has a tabbable reply-arrow button, quoted replies
+are buttons labeled “Reply to …”, and `Esc` cancels an active reply while the
+composer is focused; swipe-to-reply is an additional pointer gesture.
 
 One deliberate trade-off: the requested iMessage sent colours (`#007AFF` light,
 `#0A84FF` dark) with white 16px text measure about 4.0:1 and 3.6:1 respectively —
@@ -622,7 +666,7 @@ apply.
 
 | Path | Purpose | Fields |
 | --- | --- | --- |
-| `conversations/keury-rossely/messages/{messageId}` | Chat history; content is immutable | `senderKey` (`keury`/`rossely`), `senderName` (`Keury`/`Róssely`), `text` (0–4000 chars; empty only when `media` is present), `createdAt` (server timestamp), `updatedAt` (server timestamp; bumped on reaction change), `reactions` map (`keury`/`rossely` → one of ❤️ 😂 👍 👎 😮 😢), optional `media` map (`id`, `kind` `image`/`voice`, `mime`, `size`, `chunkCount`, `width`, `height`, `durationMs`) |
+| `conversations/keury-rossely/messages/{messageId}` | Chat history; content is immutable | `senderKey` (`keury`/`rossely`), `senderName` (`Keury`/`Róssely`), `text` (0–4000 chars; empty only when `media` is present), `createdAt` (server timestamp), `updatedAt` (server timestamp; bumped on reaction change), `reactions` map (`keury`/`rossely` → one of ❤️ 😂 👍 👎 😮 😢), optional `media` map (`id`, `kind` `image`/`voice`, `mime`, `size`, `chunkCount`, `width`, `height`, `durationMs`), optional `replyTo` map (`id`, `senderKey`, `senderName`, `preview` 1–240 chars, `kind` `text`/`image`/`voice`) |
 | `conversations/keury-rossely/media/{mediaId}/chunks/{index}` | Write-once attachment bytes | `senderKey`, `index` (0–11), `data` (base64 of ≤ 512 KiB raw bytes, ≤ 700,000 chars). The sender uploads all chunks before creating the message that references `mediaId`. |
 | `conversations/keury-rossely/presence/{keury\|rossely}` | Live status / typing heartbeat | `profileKey`, `name`, `active`, `isTyping`, `lastSeenAt`, `typingUpdatedAt` (server timestamps) |
 | `conversations/keury-rossely/receipts/{keury\|rossely}` | Read watermark | `profileKey`, `lastReadAt` (server timestamp) |
@@ -633,6 +677,13 @@ creating the local `blob:` URL. Chunk updates and deletes are denied. Retrying a
 failed media message uses a fresh media id, so chunks from the failed attempt can
 remain unreferenced; they are not visible in the chat and can only be removed with
 the Admin SDK or Firebase console.
+
+Replying stores a small `replyTo` snapshot of the original message (id, sender,
+preview and kind) on the new message. The client renders the quote from that
+snapshot, so it still shows if the original is later removed, while its id lets the
+client scroll to and highlight the original when it is still in history. Reply
+snapshots are validated by `firestore.rules` and, like all message content, cannot
+be edited after creation.
 
 How receipts work:
 
@@ -832,6 +883,26 @@ media chunks were deleted. Verified:
 - network/console audit: only localhost, `firestore.googleapis.com` and
   `identitytoolkit.googleapis.com` origins; zero WebSockets, zero `firebaseio.com`,
   zero `apis.google.com` requests and zero console errors.
+
+The swipe/arrow reply release was verified in another isolated production run:
+
+- real touch swipes through Chrome’s touch input on a 390×844 phone viewport: a
+  below-threshold swipe did nothing, a full swipe showed the reply arrow at its
+  ready state and opened the reply bar, and swiping a photo message did not open
+  the lightbox;
+- desktop mouse drag with the same threshold, cancel via X, and the hover
+  reply-arrow button; Escape cancelled an active reply without writing a message;
+- quoted replies in both directions, quote tap jumping to and highlighting the
+  original message, text and photo quote previews (with media icon), correct
+  `replyTo` snapshots in Firestore, reload persistence on both sides, and no
+  horizontal overflow at 390 px;
+- clean console and network audit (only the local origin, Firestore and Identity
+  Toolkit; no WebSockets).
+
+All five test messages, their presence/receipts and the test photo’s media chunk
+were deleted after that run; the temporary test-conversation rule was removed and
+the final rules redeployed. No test message or attachment was written to the real
+`keury-rossely` conversation.
 
 The production adapter was also exercised end-to-end against local **Firebase Auth
 and Firestore emulators** (using test-only emulator connection calls in a temporary

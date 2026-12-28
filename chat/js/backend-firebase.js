@@ -37,6 +37,8 @@ const MAX_MEDIA_BYTES = MEDIA_CHUNK_BYTES * MAX_MEDIA_CHUNKS; // 6 MiB raw
 const MEDIA_ID_PATTERN = /^[A-Za-z0-9-]{8,128}$/;
 const IMAGE_MIMES = new Set(["image/jpeg", "image/png", "image/webp"]);
 const VOICE_MIMES = new Set(["audio/webm", "audio/mp4", "audio/ogg", "audio/mpeg"]);
+const REPLY_KINDS = new Set(["text", "image", "voice"]);
+const REPLY_ID_PATTERN = /^[A-Za-z0-9-]{8,128}$/;
 // A short HTTPS safety poll runs alongside Firestore's forced long-polling stream.
 // It is incremental (only messages at/after the newest cached timestamp), so a
 // healthy conversation costs a handful of reads per tick rather than the whole
@@ -95,6 +97,26 @@ function normalizeMedia(media) {
     width: Math.max(0, Math.floor(Number(media.width) || 0)),
     height: Math.max(0, Math.floor(Number(media.height) || 0)),
     durationMs: Math.max(0, Math.floor(Number(media.durationMs) || 0)),
+  };
+}
+
+function normalizeReplyTo(replyTo) {
+  if (!replyTo || typeof replyTo !== "object") return null;
+  const id = typeof replyTo.id === "string" ? replyTo.id : "";
+  const senderKey = replyTo.senderKey;
+  if (!REPLY_ID_PATTERN.test(id) || !Object.prototype.hasOwnProperty.call(PROFILES, senderKey)) {
+    return null;
+  }
+  const kind = REPLY_KINDS.has(replyTo.kind) ? replyTo.kind : "";
+  if (!kind) return null;
+  const preview = typeof replyTo.preview === "string" ? replyTo.preview.trim().slice(0, 240) : "";
+  if (!preview) return null;
+  return {
+    id,
+    senderKey,
+    senderName: PROFILES[senderKey].name,
+    preview,
+    kind,
   };
 }
 
@@ -175,6 +197,7 @@ function normalizeMessage(snapshot) {
     updatedAt: toDate(data.updatedAt) ?? createdAt,
     reactions,
     media: normalizeMedia(data.media),
+    replyTo: normalizeReplyTo(data.replyTo),
   };
 }
 
@@ -753,7 +776,7 @@ export function createFirebaseBackend(firebaseConfig, chatSettings, options = {}
     return metadata;
   }
 
-  async function sendMessage({ id, text, media = null, onProgress = null }) {
+  async function sendMessage({ id, text, media = null, replyTo = null, onProgress = null }) {
     const sender = profile;
     if (!sender) throw makeError("unauthenticated", "Not signed in.");
     if (typeof id !== "string" || id.length < 8 || id.length > 128) {
@@ -765,6 +788,13 @@ export function createFirebaseBackend(firebaseConfig, chatSettings, options = {}
     }
     if (!media && cleanText.length < 1) {
       throw makeError("invalid-argument", "A message needs text or an attachment.");
+    }
+    let storedReplyTo = null;
+    if (replyTo) {
+      storedReplyTo = normalizeReplyTo(replyTo);
+      if (!storedReplyTo || storedReplyTo.id === id) {
+        throw makeError("invalid-argument", "Invalid reply target.");
+      }
     }
 
     // Chunks are uploaded first (write-once by the sender), then the message
@@ -781,6 +811,7 @@ export function createFirebaseBackend(firebaseConfig, chatSettings, options = {}
       reactions: {},
     };
     if (storedMedia) payload.media = storedMedia;
+    if (storedReplyTo) payload.replyTo = storedReplyTo;
     await setDoc(doc(db, ...messagesPath, id), payload);
     return id;
   }

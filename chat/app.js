@@ -50,6 +50,8 @@ const IMAGE_QUALITY_MIN = 0.48;
 const MAX_IMAGE_FILE_BYTES = 45 * 1024 * 1024;
 const MAX_VOICE_MS = 120_000;
 const MIN_VOICE_MS = 400;
+const SWIPE_REPLY_THRESHOLD = 56;
+const SWIPE_REPLY_MAX = 88;
 const NOTIFICATIONS_KEY = "reaperchat.notifications";
 const APP_PANEL_SEEN_KEY = "reaperchat.appPanelSeen";
 const VOICE_MIME_CANDIDATES = [
@@ -128,6 +130,9 @@ const state = {
   mediaCache: new Map(),
   attachment: null,
   recording: null,
+  replyTo: null,
+  swipe: null,
+  suppressClickUntil: 0,
   voiceResume: null,
   lightboxReturnFocus: null,
   lightboxMessageId: null,
@@ -248,6 +253,11 @@ function cacheDom() {
     "attachmentTitle",
     "attachmentDetail",
     "attachmentRemove",
+    "replyPreview",
+    "replyPreviewTypeIcon",
+    "replyPreviewTitle",
+    "replyPreviewText",
+    "replyPreviewCancel",
     "recordingBar",
     "recordingTime",
     "cancelRecording",
@@ -635,6 +645,9 @@ function resetChatState(profile) {
   state.mediaCache = new Map();
   state.attachment = null;
   state.recording = null;
+  state.replyTo = null;
+  state.swipe = null;
+  state.suppressClickUntil = 0;
   state.voiceResume = null;
   state.lightboxReturnFocus = null;
   state.lightboxMessageId = null;
@@ -658,6 +671,7 @@ function clearChatDom() {
   dom.sendButton.disabled = true;
   dom.srAnnouncer.textContent = "";
   resetAttachmentUI();
+  updateReplyUI();
   updateRecordingUI();
   updateAppButtonDot();
 }
@@ -688,6 +702,8 @@ function teardownSession() {
   state.presenceQueued = false;
   state.readMarkInFlight = false;
   closeReactionPicker();
+  cancelSwipeGesture();
+  clearReply();
   stopRecordingSilently();
   clearAttachment();
   closeLightbox({ restoreFocus: false });
@@ -724,6 +740,7 @@ async function enterChat(profile) {
   dom.composerInput.value = "";
   dom.recordingBar.hidden = true;
   resetAttachmentUI();
+  updateReplyUI();
   updateComposerUI();
   updateComposerKeyboardHints();
   updateDocumentTitle();
@@ -842,6 +859,7 @@ async function lockChat({ sessionEnded = false, message = "" } = {}) {
     state.jumpReason = null;
     state.unreadWhileHidden = 0;
     closeReactionPicker();
+    cancelSwipeGesture();
     stopRecordingSilently();
     closeLightbox({ restoreFocus: false });
     releaseMediaCache();
@@ -850,6 +868,9 @@ async function lockChat({ sessionEnded = false, message = "" } = {}) {
     state.mediaCache = new Map();
     state.attachment = null;
     state.recording = null;
+    state.replyTo = null;
+    state.swipe = null;
+    state.suppressClickUntil = 0;
     clearToasts();
     clearChatDom();
     state.locking = false;
@@ -888,6 +909,7 @@ function normalizeIncomingMessage(raw) {
     createdAtMs: createdAt.getTime(),
     reactions: { ...(raw.reactions ?? {}) },
     media: raw.media && typeof raw.media === "object" ? { ...raw.media } : null,
+    replyTo: raw.replyTo && typeof raw.replyTo === "object" ? { ...raw.replyTo } : null,
     pending: false,
     failed: false,
   };
@@ -1823,6 +1845,92 @@ function handleVoiceButtonClick() {
   void startVoiceRecording();
 }
 
+function replyPreviewFor(message) {
+  const text = String(message.text || "").replace(/\s+/g, " ").trim();
+  if (message.media) {
+    return {
+      kind: message.media.kind,
+      preview: truncate(
+        text || (message.media.kind === "image" ? "Photo" : "Voice note"),
+        200,
+      ),
+    };
+  }
+  return { kind: "text", preview: truncate(text || "Message", 200) };
+}
+
+function updateReplyUI() {
+  if (!dom.replyPreview) return;
+  const reply = state.replyTo;
+  if (!reply) {
+    dom.replyPreview.hidden = true;
+    dom.replyPreviewTitle.textContent = "Replying to…";
+    dom.replyPreviewText.textContent = "";
+    if (dom.replyPreviewTypeIcon.dataset.iconName !== "reply") {
+      dom.replyPreviewTypeIcon.dataset.iconName = "reply";
+      dom.replyPreviewTypeIcon.innerHTML = icon("reply");
+    }
+    return;
+  }
+  const replyingToSelf = reply.senderKey === state.me?.key;
+  dom.replyPreviewTitle.textContent = `Replying to ${
+    replyingToSelf ? "yourself" : reply.senderName || state.other?.name || "message"
+  }`;
+  dom.replyPreviewText.textContent = reply.preview || "Message";
+  const iconName = reply.kind === "image" ? "image" : reply.kind === "voice" ? "mic" : "reply";
+  if (dom.replyPreviewTypeIcon.dataset.iconName !== iconName) {
+    dom.replyPreviewTypeIcon.dataset.iconName = iconName;
+    dom.replyPreviewTypeIcon.innerHTML = icon(iconName);
+  }
+  dom.replyPreview.hidden = false;
+}
+
+function clearReply() {
+  if (!state.replyTo) {
+    updateReplyUI();
+    return;
+  }
+  state.replyTo = null;
+  updateReplyUI();
+}
+
+function startReply(messageId) {
+  if (!state.me) return;
+  const recording = state.recording;
+  if (recording && (recording.active || recording.starting || recording.finishing)) return;
+  const message = findRealMessage(messageId);
+  if (!message) return;
+  const info = replyPreviewFor(message);
+  state.replyTo = {
+    id: message.id,
+    senderKey: message.senderKey,
+    senderName: message.senderName,
+    preview: info.preview,
+    kind: info.kind,
+  };
+  updateReplyUI();
+  if (dom.lightbox && !dom.lightbox.hidden) closeLightbox({ restoreFocus: false });
+  dom.composerInput.focus({ preventScroll: true });
+}
+
+function jumpToMessage(messageId) {
+  if (!messageId) return;
+  const row = findRowElement(messageId);
+  if (!row) {
+    showToast("The original message isn’t available in this chat anymore.", "error");
+    return;
+  }
+  row.scrollIntoView({
+    block: "center",
+    inline: "nearest",
+    behavior: prefersReducedMotion.matches ? "auto" : "smooth",
+  });
+  row.classList.remove("is-highlighted");
+  void row.offsetWidth;
+  row.classList.add("is-highlighted");
+  window.setTimeout(() => row.classList.remove("is-highlighted"), 1600);
+}
+
 function updateComposerUI() {
   const value = dom.composerInput.value;
   const hasText = value.trim().length > 0;
@@ -1906,6 +2014,7 @@ function sendMessageFromComposer() {
   let localBlob = null;
   let localMediaUrl = null;
   let uploadLabel = "Sending…";
+  const replyTo = state.replyTo ? { ...state.replyTo } : null;
   if (attachment) {
     const mediaId = makeId();
     const chunkCount = Math.max(1, Math.ceil(attachment.blob.size / MEDIA_CHUNK_BYTES));
@@ -1938,6 +2047,7 @@ function sendMessageFromComposer() {
     senderName: state.me.name,
     text,
     media,
+    replyTo,
     localBlob,
     localMediaUrl,
     uploadLabel,
@@ -1952,6 +2062,7 @@ function sendMessageFromComposer() {
   state.seenIds.add(id);
   state.animateIds.add(id);
   resetComposer();
+  clearReply();
   stopTyping();
   state.atBottom = true;
   state.jumpReason = null;
@@ -1965,6 +2076,7 @@ async function deliverMessage(id, text) {
   try {
     const pending = state.pending.get(id);
     const media = pending?.media ?? null;
+    const replyTo = pending?.replyTo ?? null;
     const blob = pending?.localBlob ?? null;
     const onProgress = media
       ? (done, total) => {
@@ -1983,6 +2095,7 @@ async function deliverMessage(id, text) {
       id,
       text,
       media: media ? { ...media, blob } : null,
+      replyTo,
       onProgress,
     });
     state.inFlightSends.add(request);
@@ -2250,6 +2363,169 @@ function makeSeparator(date) {
   separator.setAttribute("role", "separator");
   separator.append(makeElement("span", "", formatSeparator(date, new Date())));
   return separator;
+}
+
+function cleanupSwipeGesture({ snap = false } = {}) {
+  const swipe = state.swipe;
+  state.swipe = null;
+  if (!swipe) return;
+  const { row, bubble, indicator, pointerId, dragging } = swipe;
+  if (dragging || swipe.axisLocked === "left") {
+    try {
+      window.getSelection()?.removeAllRanges();
+    } catch (_error) {
+      /* Selection API can be unavailable in embedded contexts. */
+    }
+  }
+  if (dragging) {
+    try {
+      dom.messageList?.releasePointerCapture?.(pointerId);
+    } catch (_error) {
+      /* Pointer capture may already have been released. */
+    }
+  }
+  if (row) row.classList.remove("is-swiping", "will-reply");
+  if (bubble) {
+    if (snap && dragging && row) {
+      row.classList.add("is-snapping");
+      bubble.style.transform = "";
+      window.setTimeout(() => row.classList.remove("is-snapping"), 220);
+    } else {
+      bubble.style.transform = "";
+    }
+  }
+  indicator?.remove();
+}
+
+function cancelSwipeGesture() {
+  cleanupSwipeGesture({ snap: false });
+}
+
+function beginSwipeDrag(swipe, event) {
+  swipe.dragging = true;
+  closeReactionPicker();
+  try {
+    window.getSelection()?.removeAllRanges();
+  } catch (_error) {
+    /* Selection API can be unavailable in embedded contexts. */
+  }
+  swipe.row.classList.add("is-swiping");
+  const bubbleRect = swipe.bubble.getBoundingClientRect();
+  const rowRect = swipe.row.getBoundingClientRect();
+  const indicator = makeElement("span", "swipe-reply-indicator");
+  indicator.setAttribute("aria-hidden", "true");
+  indicator.innerHTML = icon("reply");
+  indicator.style.left = `${Math.max(4, Math.round(bubbleRect.left - rowRect.left - 36))}px`;
+  indicator.style.top = `${Math.round(bubbleRect.top - rowRect.top + bubbleRect.height / 2)}px`;
+  swipe.row.append(indicator);
+  swipe.indicator = indicator;
+  try {
+    dom.messageList.setPointerCapture(event.pointerId);
+  } catch (_error) {
+    /* Synthetic or already-cancelled pointers can reject capture. */
+  }
+}
+
+function handleMessagePointerDown(event) {
+  if (!state.me) return;
+  if (event.pointerType === "mouse" && event.button !== 0) return;
+  if (event.isPrimary === false) return;
+  if (state.swipe) cleanupSwipeGesture({ snap: false });
+  if ((dom.lightbox && !dom.lightbox.hidden) || (dom.appPanel && !dom.appPanel.hidden)) {
+    return;
+  }
+  const recording = state.recording;
+  if (recording && (recording.active || recording.starting || recording.finishing)) return;
+  const target = event.target instanceof Element ? event.target : null;
+  if (!target) return;
+  if (
+    target.closest(
+      "a, audio, input, textarea, select, .react-trigger, .reaction-chip, .retry-button, .reply-trigger, .reply-quote, .voice-toggle, .media-retry",
+    )
+  ) {
+    return;
+  }
+  const button = target.closest("button");
+  if (button && !button.classList.contains("media-image-button")) return;
+  const bubble = target.closest(".bubble");
+  if (!bubble) return;
+  const row = bubble.closest(".message-row");
+  const messageId = row?.dataset.messageId;
+  if (!messageId || !findRealMessage(messageId)) return;
+  state.swipe = {
+    messageId,
+    pointerId: event.pointerId,
+    startX: event.clientX,
+    startY: event.clientY,
+    bubble,
+    row,
+    dragging: false,
+    axisLocked: null,
+    offset: 0,
+    indicator: null,
+  };
+}
+
+function handleMessagePointerMove(event) {
+  const swipe = state.swipe;
+  if (!swipe || swipe.pointerId !== event.pointerId) return;
+  if (swipe.axisLocked) return;
+  const dx = event.clientX - swipe.startX;
+  const dy = event.clientY - swipe.startY;
+  if (!swipe.dragging) {
+    if (Math.abs(dx) < 8 && Math.abs(dy) < 8) return;
+    if (Math.abs(dy) >= Math.abs(dx)) {
+      swipe.axisLocked = "vertical";
+      return;
+    }
+    if (dx <= 0) {
+      swipe.axisLocked = "left";
+      return;
+    }
+    beginSwipeDrag(swipe, event);
+  }
+  if (event.cancelable) event.preventDefault();
+  const offset = Math.min(SWIPE_REPLY_MAX, Math.max(0, dx));
+  swipe.offset = offset;
+  swipe.bubble.style.transform = `translateX(${offset}px)`;
+  const ready = offset >= SWIPE_REPLY_THRESHOLD;
+  swipe.row.classList.toggle("will-reply", ready);
+  if (swipe.indicator) {
+    swipe.indicator.style.opacity = String(Math.min(1, offset / 30));
+    swipe.indicator.style.transform = `translateY(-50%) scale(${
+      0.8 + 0.2 * Math.min(1, offset / SWIPE_REPLY_THRESHOLD)
+    })`;
+    swipe.indicator.classList.toggle("is-ready", ready);
+  }
+}
+
+function handleMessagePointerUp(event) {
+  const swipe = state.swipe;
+  if (!swipe || swipe.pointerId !== event.pointerId) return;
+  const dragged = Boolean(swipe.dragging);
+  const shouldReply = dragged && swipe.offset >= SWIPE_REPLY_THRESHOLD;
+  const messageId = swipe.messageId;
+  if (dragged) state.suppressClickUntil = performance.now() + 350;
+  cleanupSwipeGesture({ snap: dragged && !shouldReply });
+  if (shouldReply) startReply(messageId);
+}
+
+function handleMessagePointerCancel(event) {
+  const swipe = state.swipe;
+  if (!swipe || swipe.pointerId !== event.pointerId) return;
+  if (swipe.dragging) state.suppressClickUntil = performance.now() + 350;
+  cleanupSwipeGesture({ snap: true });
+}
+
+function handleSwipeClickCapture(event) {
+  if (!state.suppressClickUntil) return;
+  if (performance.now() > state.suppressClickUntil) {
+    state.suppressClickUntil = 0;
+    return;
+  }
+  state.suppressClickUntil = 0;
+  event.preventDefault();
+  event.stopPropagation();
 }
 
 function findDisplayedMessage(messageId) {
@@ -2522,6 +2798,42 @@ function restoreVoicePlayback(saved) {
   else audio.addEventListener("loadedmetadata", apply, { once: true });
 }
 
+function makeReplyTrigger(message) {
+  const trigger = makeElement("button", "reply-trigger");
+  trigger.type = "button";
+  trigger.dataset.action = "reply";
+  const targetLabel =
+    message.senderKey === state.me.key ? "your message" : `${state.other.name}’s message`;
+  trigger.setAttribute("aria-label", `Reply to ${targetLabel}`);
+  trigger.title = "Reply";
+  trigger.innerHTML = icon("reply");
+  return trigger;
+}
+
+function makeReplyQuote(message) {
+  const reply = message.replyTo;
+  if (!reply) return null;
+  const quote = makeElement("button", "reply-quote");
+  quote.type = "button";
+  quote.dataset.action = "reply-jump";
+  quote.dataset.replyId = reply.id || "";
+  const senderLabel =
+    reply.senderKey === state.me?.key ? "You" : reply.senderName || state.other?.name || "Message";
+  const preview = reply.preview || "Message";
+  quote.setAttribute("aria-label", `Reply to ${senderLabel}: ${preview}. Show original message`);
+  quote.title = "Show original message";
+  quote.append(makeElement("span", "reply-quote-name", senderLabel));
+  const previewRow = makeElement("span", "reply-quote-text");
+  if (reply.kind === "image" || reply.kind === "voice") {
+    const iconSlot = makeElement("span", "reply-quote-icon");
+    iconSlot.innerHTML = icon(reply.kind === "image" ? "image" : "mic");
+    previewRow.append(iconSlot);
+  }
+  previewRow.append(document.createTextNode(preview));
+  quote.append(previewRow);
+  return quote;
+}
+
 function makeMessageRow(message, { groupStart, groupEnd, isLastOutgoing }) {
   const mine = message.senderKey === state.me.key;
   const row = makeElement(
@@ -2538,6 +2850,15 @@ function makeMessageRow(message, { groupStart, groupEnd, isLastOutgoing }) {
   const senderLabel = mine ? "You" : message.senderName || state.other.name;
   const fullTimeLabel = formatSeparator(message.createdAt, new Date());
   bubble.title = `${senderLabel} · ${fullTimeLabel}`;
+  const quote = makeReplyQuote(message);
+  if (quote) bubble.append(quote);
+  const replyDescription = message.replyTo
+    ? `Replying to ${
+        message.replyTo.senderKey === state.me?.key
+          ? "yourself"
+          : message.replyTo.senderName || state.other.name
+      }: ${message.replyTo.preview || "message"}. `
+    : "";
   if (message.media) {
     bubble.classList.add(
       "has-media",
@@ -2553,7 +2874,17 @@ function makeMessageRow(message, { groupStart, groupEnd, isLastOutgoing }) {
       message.media.kind === "image" ? "Photo" : "Voice note";
     bubble.setAttribute(
       "aria-label",
-      `${senderLabel}, ${fullTimeLabel}: ${description}${message.text ? `, ${message.text}` : ""}`,
+      `${senderLabel}, ${fullTimeLabel}: ${replyDescription}${description}${
+        message.text ? `, ${message.text}` : ""
+      }`,
+    );
+  } else if (message.replyTo) {
+    const body = makeElement("div", "bubble-text", message.text);
+    body.dir = "auto";
+    bubble.append(body);
+    bubble.setAttribute(
+      "aria-label",
+      `${senderLabel}, ${fullTimeLabel}: ${replyDescription}${message.text}`,
     );
   } else {
     bubble.textContent = message.text;
@@ -2568,14 +2899,24 @@ function makeMessageRow(message, { groupStart, groupEnd, isLastOutgoing }) {
   if (receipt) stack.append(receipt);
 
   const interactive = !message.pending && !message.failed;
-  const trigger = interactive ? makeReactTrigger(message) : null;
+  const reactTrigger = interactive ? makeReactTrigger(message) : null;
+  const replyTrigger = interactive ? makeReplyTrigger(message) : null;
+  const actions = makeElement("div", "message-actions");
+  if (mine) {
+    if (replyTrigger) actions.append(replyTrigger);
+    if (reactTrigger) actions.append(reactTrigger);
+  } else {
+    if (reactTrigger) actions.append(reactTrigger);
+    if (replyTrigger) actions.append(replyTrigger);
+  }
+  const hasActions = actions.childElementCount > 0;
 
   if (mine) {
-    if (trigger) row.append(trigger);
+    if (hasActions) row.append(actions);
     row.append(stack);
   } else {
     row.append(stack);
-    if (trigger) row.append(trigger);
+    if (hasActions) row.append(actions);
   }
   return row;
 }
@@ -3337,6 +3678,10 @@ function bindEvents() {
     clearAttachment();
     if (finePointerQuery.matches) dom.composerInput.focus({ preventScroll: true });
   });
+  dom.replyPreviewCancel.addEventListener("click", () => {
+    clearReply();
+    if (finePointerQuery.matches) dom.composerInput.focus({ preventScroll: true });
+  });
   dom.cancelRecording.addEventListener("click", cancelVoiceRecording);
   dom.finishRecording.addEventListener("click", finishVoiceRecording);
 
@@ -3351,13 +3696,26 @@ function bindEvents() {
     if (state.me) stopTyping();
   });
 
+  // Swipe-to-reply uses pointer events so it works with touch, pen and a mouse
+  // drag. A capture-phase click guard swallows the synthetic click on a photo
+  // button or voice bar when a drag ends on it.
+  dom.messageList.addEventListener("click", handleSwipeClickCapture, true);
+  dom.messageList.addEventListener("pointerdown", handleMessagePointerDown);
+  window.addEventListener("pointermove", handleMessagePointerMove, { passive: false });
+  window.addEventListener("pointerup", handleMessagePointerUp);
+  window.addEventListener("pointercancel", handleMessagePointerCancel);
+
   dom.messageList.addEventListener("click", (event) => {
     const actionElement = event.target.closest?.("[data-action]");
     if (!actionElement) return;
     const row = actionElement.closest(".message-row");
     const messageId = row?.dataset.messageId;
     if (!messageId) return;
-    if (actionElement.dataset.action === "react") {
+    if (actionElement.dataset.action === "reply") {
+      startReply(messageId);
+    } else if (actionElement.dataset.action === "reply-jump") {
+      jumpToMessage(actionElement.dataset.replyId ?? "");
+    } else if (actionElement.dataset.action === "react") {
       openReactionPicker(messageId, actionElement);
     } else if (actionElement.dataset.action === "chip") {
       chooseReaction(messageId, actionElement.dataset.emoji ?? "");
@@ -3372,6 +3730,7 @@ function bindEvents() {
 
   // Double-click / double-tap a bubble to open the same reaction picker.
   dom.messageList.addEventListener("dblclick", (event) => {
+    if (event.target.closest?.(".reply-quote")) return;
     const bubble = event.target.closest?.(".bubble");
     if (!bubble) return;
     const row = bubble.closest(".message-row");
@@ -3410,6 +3769,11 @@ function bindEvents() {
       if (dom.appPanel && !dom.appPanel.hidden) {
         event.preventDefault();
         closeAppPanel();
+        return;
+      }
+      if (state.replyTo && document.activeElement === dom.composerInput) {
+        event.preventDefault();
+        clearReply();
         return;
       }
     }

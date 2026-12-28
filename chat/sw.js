@@ -4,7 +4,7 @@
  *
  * Bump CACHE_VERSION whenever the static shell changes so old copies are removed.
  */
-const CACHE_VERSION = "reaperchat-shell-v1.3.0";
+const CACHE_VERSION = "reaperchat-shell-v1.4.0";
 const APP_SHELL = [
   "./",
   "./index.html",
