@@ -20,7 +20,8 @@ the long-lived stream. See [Network compatibility](#network-compatibility-and-re
 > `kryreaper/kryreaper.github.io` at <https://kryreaper.github.io/chat/>.
 > The current release adds Firestore-stored photos and voice notes, the
 > install/notification panel, swipe/arrow quoted replies, and the matching
-> deployed Firestore rules.
+> deployed Firestore rules. It also includes build-version handshaking so an
+> installed app recovers automatically from a stale cached shell after an update.
 > **You do not need to repeat Section 2 to use it** — that section remains as the
 > exact recreation/replacement guide.
 
@@ -537,8 +538,25 @@ git push origin HEAD
 ```
 
 GitHub Pages can take a minute to propagate. The service worker is network-first
-for the app shell, so a normal reload picks up the new version; if you changed the
-static file list, bump `CACHE_VERSION` in [`sw.js`](sw.js) as well.
+and uses `cache: "no-store"` for navigations and app files, so it bypasses the
+browser HTTP cache and picks up a new deployment on the next load.
+
+**Release checklist — bump these four together for every update:**
+
+1. `<meta name="reaper-chat-build" content="vX.Y.Z" />` in [`index.html`](index.html);
+2. `const APP_BUILD = "vX.Y.Z"` at the top of [`app.js`](app.js);
+3. the `?v=vX.Y.Z` query on `styles.css` and `app.js` in [`index.html`](index.html);
+4. `CACHE_VERSION` in [`sw.js`](sw.js).
+
+Why the handshake exists: an installed app can briefly pair an older cached HTML
+shell with a newer `app.js` (or the reverse). At boot, `app.js` compares the shell’s
+`reaper-chat-build` meta with `APP_BUILD`. On a mismatch it refreshes once using a
+`?v=vX.Y.Z` URL so the fresh HTML shell and versioned CSS/script load together
+instead of leaving the app stuck. If the refresh cannot fix the mismatch (for
+example, offline with an old shell), boot continues safely and reply features whose
+DOM is missing stay disabled; the warning
+`[ReaperChat] Shell and script versions still differ…` appears in the console. The
+next online launch installs the matching shell and service worker.
 
 ### Install on Róssely’s iPhone
 
@@ -943,6 +961,7 @@ redeploy it (Section 2.5) and repeat the short
 | Network panel shows a `firebaseio.com` or `wss://` attempt | This build should never do that. Hard-refresh/clear site data so the updated service worker and app shell load, verify the deployment contains the updated `index.html`, and check DevTools → Sources. |
 | Preview badge is visible on the deployed site | You opened a URL with `?preview=1` on localhost only — preview is disabled on the deployed host. Remove the parameter; if a Preview badge ever appears in production, hard-refresh/clear site data and verify you deployed this `chat/` folder. |
 | Site shows an old version after a deploy | GitHub Pages propagation delay; wait for the Actions run. The service worker is network-first for app files, so reload once online. As a last resort clear site data or bump `CACHE_VERSION` in `sw.js`. |
+| Stuck on “Opening your private chat…” after an update | This is the old cached-HTML/new-script mismatch fixed by the build-version handshake. Current builds refresh once automatically with `?v=`; if an ancient shell is still cached, reload once online/clear site data. Make sure all four release-checklist versions match. |
 | `Pages` gives 404 at `/chat` | Ensure the file is at `chat/index.html` in the root of the `kryreaper.github.io` repo, the Pages source is the repo root of the branch you pushed, and the folder name is lowercase `chat`. |
 | Images/icons missing | Deploy the whole `chat/` folder including `assets/`, `js/`, `vendor/` and `manifest.webmanifest`; don’t copy only `index.html`. |
 | “Microphone permission is blocked…” / voice recording won’t start | Allow microphone access for the site in the browser’s site settings (and close other apps using the mic), then try again. Recording needs HTTPS or localhost. |

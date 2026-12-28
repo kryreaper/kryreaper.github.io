@@ -4,7 +4,7 @@
  *
  * Bump CACHE_VERSION whenever the static shell changes so old copies are removed.
  */
-const CACHE_VERSION = "reaperchat-shell-v1.4.0";
+const CACHE_VERSION = "reaperchat-shell-v1.4.1";
 const APP_SHELL = [
   "./",
   "./index.html",
@@ -30,7 +30,20 @@ self.addEventListener("install", (event) => {
   event.waitUntil(
     caches
       .open(CACHE_VERSION)
-      .then((cache) => cache.addAll(APP_SHELL))
+      .then(async (cache) => {
+        // Fetch the shell without HTTP-cache reuse so a newly deployed worker
+        // never populates its fresh cache with an older app.js/styles/index.html.
+        await Promise.all(
+          APP_SHELL.map(async (entry) => {
+            const url = new URL(entry, self.registration.scope);
+            const response = await fetch(url, { cache: "no-store" });
+            if (!response.ok || response.type !== "basic") {
+              throw new Error(`Shell asset failed: ${entry} (${response.status})`);
+            }
+            await cache.put(url.href, response);
+          }),
+        );
+      })
       .then(() => self.skipWaiting()),
   );
 });
@@ -61,7 +74,7 @@ self.addEventListener("fetch", (event) => {
     // Network-first for pages so a new deployment appears immediately; fall back
     // to the cached shell when offline or when the connection is unreliable.
     event.respondWith(
-      fetch(request)
+      fetch(request, { cache: "no-store" })
         .then((response) => {
           if (response.ok) {
             const copy = response.clone();
@@ -108,7 +121,7 @@ self.addEventListener("fetch", (event) => {
   }
 
   event.respondWith(
-    fetch(request)
+    fetch(request, { cache: "no-store" })
       .then((response) => {
         if (response.ok && response.type === "basic") {
           const copy = response.clone();

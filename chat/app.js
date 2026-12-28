@@ -22,6 +22,11 @@ import { icon, fillIconSlots } from "./js/icons.js";
 
 const THEME_KEY = "reaperchat.theme";
 const THEME_MODES = ["system", "light", "dark"];
+// Keep this in sync with <meta name="reaper-chat-build"> and the ?v= query on
+// styles.css/app.js in index.html. If a stale HTML shell pairs with this script,
+// boot refreshes once with a cache-busting URL before doing anything else.
+const APP_BUILD = "v1.4.1";
+const SHELL_RELOAD_KEY = "reaperchat.shellReload";
 const MAX_MESSAGE_LENGTH = 4000;
 const CHAR_COUNT_THRESHOLD = 3600;
 const GROUP_GAP_MINUTES = 5;
@@ -1859,8 +1864,22 @@ function replyPreviewFor(message) {
   return { kind: "text", preview: truncate(text || "Message", 200) };
 }
 
+function replyIcon() {
+  return '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="m9.4 7.1-4.9 4.7 4.9 4.7"/><path d="M4.9 11.8h8.3a5.6 5.6 0 0 1 5.6 5.6v1.2"/></svg>';
+}
+
+function repliesSupported() {
+  return Boolean(
+    dom.replyPreview &&
+      dom.replyPreviewTitle &&
+      dom.replyPreviewText &&
+      dom.replyPreviewTypeIcon &&
+      dom.replyPreviewCancel,
+  );
+}
+
 function updateReplyUI() {
-  if (!dom.replyPreview) return;
+  if (!repliesSupported()) return;
   const reply = state.replyTo;
   if (!reply) {
     dom.replyPreview.hidden = true;
@@ -1868,7 +1887,7 @@ function updateReplyUI() {
     dom.replyPreviewText.textContent = "";
     if (dom.replyPreviewTypeIcon.dataset.iconName !== "reply") {
       dom.replyPreviewTypeIcon.dataset.iconName = "reply";
-      dom.replyPreviewTypeIcon.innerHTML = icon("reply");
+      dom.replyPreviewTypeIcon.innerHTML = replyIcon();
     }
     return;
   }
@@ -1880,7 +1899,8 @@ function updateReplyUI() {
   const iconName = reply.kind === "image" ? "image" : reply.kind === "voice" ? "mic" : "reply";
   if (dom.replyPreviewTypeIcon.dataset.iconName !== iconName) {
     dom.replyPreviewTypeIcon.dataset.iconName = iconName;
-    dom.replyPreviewTypeIcon.innerHTML = icon(iconName);
+    dom.replyPreviewTypeIcon.innerHTML =
+      iconName === "reply" ? replyIcon() : icon(iconName);
   }
   dom.replyPreview.hidden = false;
 }
@@ -1895,7 +1915,7 @@ function clearReply() {
 }
 
 function startReply(messageId) {
-  if (!state.me) return;
+  if (!state.me || !repliesSupported()) return;
   const recording = state.recording;
   if (recording && (recording.active || recording.starting || recording.finishing)) return;
   const message = findRealMessage(messageId);
@@ -2414,7 +2434,7 @@ function beginSwipeDrag(swipe, event) {
   const rowRect = swipe.row.getBoundingClientRect();
   const indicator = makeElement("span", "swipe-reply-indicator");
   indicator.setAttribute("aria-hidden", "true");
-  indicator.innerHTML = icon("reply");
+  indicator.innerHTML = replyIcon();
   indicator.style.left = `${Math.max(4, Math.round(bubbleRect.left - rowRect.left - 36))}px`;
   indicator.style.top = `${Math.round(bubbleRect.top - rowRect.top + bubbleRect.height / 2)}px`;
   swipe.row.append(indicator);
@@ -2427,7 +2447,7 @@ function beginSwipeDrag(swipe, event) {
 }
 
 function handleMessagePointerDown(event) {
-  if (!state.me) return;
+  if (!state.me || !repliesSupported()) return;
   if (event.pointerType === "mouse" && event.button !== 0) return;
   if (event.isPrimary === false) return;
   if (state.swipe) cleanupSwipeGesture({ snap: false });
@@ -2799,6 +2819,7 @@ function restoreVoicePlayback(saved) {
 }
 
 function makeReplyTrigger(message) {
+  if (!repliesSupported()) return null;
   const trigger = makeElement("button", "reply-trigger");
   trigger.type = "button";
   trigger.dataset.action = "reply";
@@ -2806,7 +2827,7 @@ function makeReplyTrigger(message) {
     message.senderKey === state.me.key ? "your message" : `${state.other.name}’s message`;
   trigger.setAttribute("aria-label", `Reply to ${targetLabel}`);
   trigger.title = "Reply";
-  trigger.innerHTML = icon("reply");
+  trigger.innerHTML = replyIcon();
   return trigger;
 }
 
@@ -3678,7 +3699,7 @@ function bindEvents() {
     clearAttachment();
     if (finePointerQuery.matches) dom.composerInput.focus({ preventScroll: true });
   });
-  dom.replyPreviewCancel.addEventListener("click", () => {
+  dom.replyPreviewCancel?.addEventListener("click", () => {
     clearReply();
     if (finePointerQuery.matches) dom.composerInput.focus({ preventScroll: true });
   });
@@ -3866,7 +3887,55 @@ async function finishBoot() {
   else showAuthScreen();
 }
 
+function repairStaleShell() {
+  const shellBuild =
+    document
+      .querySelector('meta[name="reaper-chat-build"]')
+      ?.getAttribute("content") || "";
+  if (shellBuild === APP_BUILD) {
+    try {
+      const url = new URL(window.location.href);
+      if (url.searchParams.get("v") === APP_BUILD) {
+        url.searchParams.delete("v");
+        window.history.replaceState(null, "", url.toString());
+      }
+    } catch (_error) {
+      /* History replacement is cosmetic. */
+    }
+    return false;
+  }
+  let attempted = "";
+  try {
+    attempted = sessionStorage.getItem(SHELL_RELOAD_KEY) || "";
+  } catch (_error) {
+    /* Storage can be blocked; the guards below still keep boot working. */
+  }
+  if (attempted === APP_BUILD) {
+    console.warn(
+      "[ReaperChat] Shell and script versions still differ after one refresh; continuing with the features this shell supports.",
+      shellBuild || "unknown",
+      APP_BUILD,
+    );
+    return false;
+  }
+  try {
+    sessionStorage.setItem(SHELL_RELOAD_KEY, APP_BUILD);
+  } catch (_error) {
+    /* If storage fails, the URL cache-buster below still gets a fresh shell. */
+  }
+  try {
+    const url = new URL(window.location.href);
+    url.searchParams.set("v", APP_BUILD);
+    window.location.replace(url.toString());
+    return true;
+  } catch (_error) {
+    console.warn("[ReaperChat] Couldn’t refresh the app shell automatically.");
+    return false;
+  }
+}
+
 async function boot() {
+  if (repairStaleShell()) return;
   cacheDom();
   fillIconSlots();
   state.themeMode = storedThemeMode();
@@ -3885,7 +3954,9 @@ async function boot() {
   } else if (isFirebaseConfigured(firebaseConfig)) {
     state.mode = "firebase";
     try {
-      const { createFirebaseBackend } = await import("./js/backend-firebase.js");
+      const { createFirebaseBackend } = await import(
+        `./js/backend-firebase.js?v=${encodeURIComponent(APP_BUILD)}`
+      );
       state.backend = createFirebaseBackend(firebaseConfig, CHAT_SETTINGS, {
         onSessionLost: handleSessionLost,
       });
